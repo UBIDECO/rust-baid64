@@ -40,7 +40,7 @@ fn check<const LEN: usize>(hri: &'static str, payload: [u8; LEN]) -> [u8; 4] {
     let mut sha = sha2::Sha256::new_with_prefix(key);
     sha.update(payload);
     let sha = sha.finalize();
-    [sha[0], sha[1], sha[1], sha[2]]
+    [sha[0], sha[1], sha[2], sha[3]]
 }
 
 pub trait DisplayBaid64<const LEN: usize = 32> {
@@ -325,7 +325,7 @@ mod tests {
         let mut sha = Sha256::new_with_prefix(key);
         sha.update(payload);
         let sha_result = sha.finalize();
-        let expected = [sha_result[0], sha_result[1], sha_result[1], sha_result[2]];
+        let expected = [sha_result[0], sha_result[1], sha_result[2], sha_result[3]];
 
         let result = check(hri, payload);
         assert_eq!(result, expected, "Checksum does not match expected value");
