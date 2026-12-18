@@ -23,8 +23,9 @@
 #![forbid(unsafe_code)]
 
 //! URL- and chunking-safe Base64 encoding for fixed-size identifiers, extended
-//! with human-readable identifiers (HRI) and mnemonic checksums, alongside a
-//! compact, auditable RFC 4648 [`base64`] implementation.
+//! with human-readable identifiers (HRI) and mnemonic checksums, alongside
+//! compact, auditable RFC 4648 [`base64`] and phonetic [`mnemonic`]
+//! implementations.
 //!
 //! Baid64 ([`baid64`]) uses the 64-character alphabet [`BAID64_ALPHABET`]
 //! (`A-Za-z0-9_~`), avoiding `-`, `:`, `#`, and `=` so identifiers can be
@@ -83,6 +84,7 @@
 
 pub mod baid64;
 pub mod base64;
+pub mod mnemonic;
 
 pub use baid64::{
     BAID64_ALPHABET, Baid64Display, Baid64ParseError, DisplayBaid64, FromBaid64Str, HRI_MAX_LEN,

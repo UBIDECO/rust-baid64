@@ -1,0 +1,1370 @@
+// Base64 encoding extended with HRP and mnemonic checksum information
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Written in 2024-2027 by
+//     Dr. Maxim Orlovsky <orlovsky@ubideco.org>
+//
+// Copyright (C) 2024-2027 UBIDECO Institute, Switzerland. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// Derived from the `mnemonicode` specification and 1,633-word dictionary by
+// Oren Tirosh (Copyright (c) 2000 Oren Tirosh <oren@hishome.net>) and the
+// `mnemonic` Rust port by Matt Brubeck (Copyright (c) 2017 Matt Brubeck
+// <mbrubeck@limpet.net>), originally distributed under the MIT License:
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+//! Compact, const-friendly, and auditable phonetic mnemonic encoding and
+//! decoding (`mnemonicode`).
+//!
+//! Encodes binary data into hyphen-separated English words from a compile-time
+//! verified 1,633-word dictionary ([`WORDS`]): each 32-bit little-endian group
+//! maps to three base words (`w0-w1-w2`), separated from subsequent groups by
+//! `"--"`, while trailing 8-, 16-, and 24-bit remainders map unambiguously to
+//! one, two, or three words (using one of the seven 3-letter remainder words in
+//! the third position).
+//!
+//! Provides zero-allocation `const` slice primitives ([`encode_slice`],
+//! [`decode_slice`]), a stack-allocated 4-byte [`WordTriple`], a streaming
+//! zero-allocation [`MnemonicDisplay`] adapter ([`display`]), and allocating
+//! helpers ([`encode`], [`to_string`], [`decode`]).
+//!
+//! All decoders strictly enforce canonical encoding: only lowercase ASCII words
+//! separated by canonical `"-"` (intra-group) and `"--"` (inter-group) hyphens
+//! are accepted, and non-canonical integer overflows in 8-, 16-, 24-, and
+//! 32-bit groups are rejected.
+//!
+//! # Example
+//!
+//! ```
+//! use baid64::mnemonic;
+//!
+//! let bytes = [101, 2, 240, 6, 108, 11, 20, 97];
+//! let encoded = mnemonic::encode(bytes);
+//! assert_eq!(encoded, "digital-apollo-aroma--rival-artist-rebel");
+//! assert_eq!(mnemonic::decode(&encoded).unwrap(), bytes);
+//! ```
+
+use core::cmp::Ordering;
+use core::fmt::{self, Debug, Display, Formatter};
+use core::hash::{Hash, Hasher};
+use core::ops::Deref;
+
+use amplify::{Display, Error, From};
+
+/// Radix used to encode 32-bit groups into three base words (`1626^3 > 2^32`).
+pub const BASE: u32 = 1626;
+
+/// Number of dedicated 3-letter words used to disambiguate 24-bit remainders.
+pub const REMAINDER_WORDS: usize = 7;
+
+/// Total number of words in [`WORDS`] (`1633`).
+pub const WORDLIST_LEN: usize = BASE as usize + REMAINDER_WORDS;
+
+/// Minimum byte length of a word in [`WORDS`] (`3`, used by 24-bit remainder
+/// words).
+pub const MIN_WORD_LEN: usize = 3;
+
+/// Maximum byte length of a word in [`WORDS`] (`7`).
+pub const MAX_WORD_LEN: usize = 7;
+
+/// Maximum byte length of a three-word mnemonic encoding a 4-byte (`u32`)
+/// value (`7 + 1 + 7 + 1 + 7 = 23`).
+pub const TRIPLE_MAX_LEN: usize = MAX_WORD_LEN * 3 + 2;
+
+const BASE_SQ: u32 = BASE * BASE;
+
+/// Ordered 1,633-word `mnemonicode` dictionary (`1,626` base words of 4–7
+/// letters followed by `7` three-letter 24-bit remainder words).
+#[rustfmt::skip]
+pub static WORDS: [&str; WORDLIST_LEN] = [
+    "academy",  "acrobat",  "active",   "actor",    "adam",     "admiral",
+    "adrian",   "africa",   "agenda",   "agent",    "airline",  "airport",
+    "aladdin",  "alarm",    "alaska",   "albert",   "albino",   "album",
+    "alcohol",  "alex",     "algebra",  "alibi",    "alice",    "alien",
+    "alpha",    "alpine",   "amadeus",  "amanda",   "amazon",   "amber",
+    "america",  "amigo",    "analog",   "anatomy",  "angel",    "animal",
+    "antenna",  "antonio",  "apollo",   "april",    "archive",  "arctic",
+    "arizona",  "arnold",   "aroma",    "arthur",   "artist",   "asia",
+    "aspect",   "aspirin",  "athena",   "athlete",  "atlas",    "audio",
+    "august",   "austria",  "axiom",    "aztec",    "balance",  "ballad",
+    "banana",   "bandit",   "banjo",    "barcode",  "baron",    "basic",
+    "battery",  "belgium",  "berlin",   "bermuda",  "bernard",  "bikini",
+    "binary",   "bingo",    "biology",  "block",    "blonde",   "bonus",
+    "boris",    "boston",   "boxer",    "brandy",   "bravo",    "brazil",
+    "bronze",   "brown",    "bruce",    "bruno",    "burger",   "burma",
+    "cabinet",  "cactus",   "cafe",     "cairo",    "cake",     "calypso",
+    "camel",    "camera",   "campus",   "canada",   "canal",    "cannon",
+    "canoe",    "cantina",  "canvas",   "canyon",   "capital",  "caramel",
+    "caravan",  "carbon",   "cargo",    "carlo",    "carol",    "carpet",
+    "cartel",   "casino",   "castle",   "castro",   "catalog",  "caviar",
+    "cecilia",  "cement",   "center",   "century",  "ceramic",  "chamber",
+    "chance",   "change",   "chaos",    "charlie",  "charm",    "charter",
+    "chef",     "chemist",  "cherry",   "chess",    "chicago",  "chicken",
+    "chief",    "china",    "cigar",    "cinema",   "circus",   "citizen",
+    "city",     "clara",    "classic",  "claudia",  "clean",    "client",
+    "climax",   "clinic",   "clock",    "club",     "cobra",    "coconut",
+    "cola",     "collect",  "colombo",  "colony",   "color",    "combat",
+    "comedy",   "comet",    "command",  "compact",  "company",  "complex",
+    "concept",  "concert",  "connect",  "consul",   "contact",  "context",
+    "contour",  "control",  "convert",  "copy",     "corner",   "corona",
+    "correct",  "cosmos",   "couple",   "courage",  "cowboy",   "craft",
+    "crash",    "credit",   "cricket",  "critic",   "crown",    "crystal",
+    "cuba",     "culture",  "dallas",   "dance",    "daniel",   "david",
+    "decade",   "decimal",  "deliver",  "delta",    "deluxe",   "demand",
+    "demo",     "denmark",  "derby",    "design",   "detect",   "develop",
+    "diagram",  "dialog",   "diamond",  "diana",    "diego",    "diesel",
+    "diet",     "digital",  "dilemma",  "diploma",  "direct",   "disco",
+    "disney",   "distant",  "doctor",   "dollar",   "dominic",  "domino",
+    "donald",   "dragon",   "drama",    "dublin",   "duet",     "dynamic",
+    "east",     "ecology",  "economy",  "edgar",    "egypt",    "elastic",
+    "elegant",  "element",  "elite",    "elvis",    "email",    "energy",
+    "engine",   "english",  "episode",  "equator",  "escort",   "ethnic",
+    "europe",   "everest",  "evident",  "exact",    "example",  "exit",
+    "exotic",   "export",   "express",  "extra",    "fabric",   "factor",
+    "falcon",   "family",   "fantasy",  "fashion",  "fiber",    "fiction",
+    "fidel",    "fiesta",   "figure",   "film",     "filter",   "final",
+    "finance",  "finish",   "finland",  "flash",    "florida",  "flower",
+    "fluid",    "flute",    "focus",    "ford",     "forest",   "formal",
+    "format",   "formula",  "fortune",  "forum",    "fragile",  "france",
+    "frank",    "friend",   "frozen",   "future",   "gabriel",  "galaxy",
+    "gallery",  "gamma",    "garage",   "garden",   "garlic",   "gemini",
+    "general",  "genetic",  "genius",   "germany",  "global",   "gloria",
+    "golf",     "gondola",  "gong",     "good",     "gordon",   "gorilla",
+    "grand",    "granite",  "graph",    "green",    "group",    "guide",
+    "guitar",   "guru",     "hand",     "happy",    "harbor",   "harmony",
+    "harvard",  "havana",   "hawaii",   "helena",   "hello",    "henry",
+    "hilton",   "history",  "horizon",  "hotel",    "human",    "humor",
+    "icon",     "idea",     "igloo",    "igor",     "image",    "impact",
+    "import",   "index",    "india",    "indigo",   "input",    "insect",
+    "instant",  "iris",     "italian",  "jacket",   "jacob",    "jaguar",
+    "janet",    "japan",    "jargon",   "jazz",     "jeep",     "john",
+    "joker",    "jordan",   "jumbo",    "june",     "jungle",   "junior",
+    "jupiter",  "karate",   "karma",    "kayak",    "kermit",   "kilo",
+    "king",     "koala",    "korea",    "labor",    "lady",     "lagoon",
+    "laptop",   "laser",    "latin",    "lava",     "lecture",  "left",
+    "legal",    "lemon",    "level",    "lexicon",  "liberal",  "libra",
+    "limbo",    "limit",    "linda",    "linear",   "lion",     "liquid",
+    "liter",    "little",   "llama",    "lobby",    "lobster",  "local",
+    "logic",    "logo",     "lola",     "london",   "lotus",    "lucas",
+    "lunar",    "machine",  "macro",    "madam",    "madonna",  "madrid",
+    "maestro",  "magic",    "magnet",   "magnum",   "major",    "mama",
+    "mambo",    "manager",  "mango",    "manila",   "marco",    "marina",
+    "market",   "mars",     "martin",   "marvin",   "master",   "matrix",
+    "maximum",  "media",    "medical",  "mega",     "melody",   "melon",
+    "memo",     "mental",   "mentor",   "menu",     "mercury",  "message",
+    "metal",    "meteor",   "meter",    "method",   "metro",    "mexico",
+    "miami",    "micro",    "million",  "mineral",  "minimum",  "minus",
+    "minute",   "miracle",  "mirage",   "miranda",  "mister",   "mixer",
+    "mobile",   "model",    "modem",    "modern",   "modular",  "moment",
+    "monaco",   "monica",   "monitor",  "mono",     "monster",  "montana",
+    "morgan",   "motel",    "motif",    "motor",    "mozart",   "multi",
+    "museum",   "music",    "mustang",  "natural",  "neon",     "nepal",
+    "neptune",  "nerve",    "neutral",  "nevada",   "news",     "ninja",
+    "nirvana",  "normal",   "nova",     "novel",    "nuclear",  "numeric",
+    "nylon",    "oasis",    "object",   "observe",  "ocean",    "octopus",
+    "olivia",   "olympic",  "omega",    "opera",    "optic",    "optimal",
+    "orange",   "orbit",    "organic",  "orient",   "origin",   "orlando",
+    "oscar",    "oxford",   "oxygen",   "ozone",    "pablo",    "pacific",
+    "pagoda",   "palace",   "pamela",   "panama",   "panda",    "panel",
+    "panic",    "paradox",  "pardon",   "paris",    "parker",   "parking",
+    "parody",   "partner",  "passage",  "passive",  "pasta",    "pastel",
+    "patent",   "patriot",  "patrol",   "patron",   "pegasus",  "pelican",
+    "penguin",  "pepper",   "percent",  "perfect",  "perfume",  "period",
+    "permit",   "person",   "peru",     "phone",    "photo",    "piano",
+    "picasso",  "picnic",   "picture",  "pigment",  "pilgrim",  "pilot",
+    "pirate",   "pixel",    "pizza",    "planet",   "plasma",   "plaster",
+    "plastic",  "plaza",    "pocket",   "poem",     "poetic",   "poker",
+    "polaris",  "police",   "politic",  "polo",     "polygon",  "pony",
+    "popcorn",  "popular",  "postage",  "postal",   "precise",  "prefix",
+    "premium",  "present",  "price",    "prince",   "printer",  "prism",
+    "private",  "product",  "profile",  "program",  "project",  "protect",
+    "proton",   "public",   "pulse",    "puma",     "pyramid",  "queen",
+    "radar",    "radio",    "random",   "rapid",    "rebel",    "record",
+    "recycle",  "reflex",   "reform",   "regard",   "regular",  "relax",
+    "report",   "reptile",  "reverse",  "ricardo",  "ringo",    "ritual",
+    "robert",   "robot",    "rocket",   "rodeo",    "romeo",    "royal",
+    "russian",  "safari",   "salad",    "salami",   "salmon",   "salon",
+    "salute",   "samba",    "sandra",   "santana",  "sardine",  "school",
+    "screen",   "script",   "second",   "secret",   "section",  "segment",
+    "select",   "seminar",  "senator",  "senior",   "sensor",   "serial",
+    "service",  "sheriff",  "shock",    "sierra",   "signal",   "silicon",
+    "silver",   "similar",  "simon",    "single",   "siren",    "slogan",
+    "social",   "soda",     "solar",    "solid",    "solo",     "sonic",
+    "soviet",   "special",  "speed",    "spiral",   "spirit",   "sport",
+    "static",   "station",  "status",   "stereo",   "stone",    "stop",
+    "street",   "strong",   "student",  "studio",   "style",    "subject",
+    "sultan",   "super",    "susan",    "sushi",    "suzuki",   "switch",
+    "symbol",   "system",   "tactic",   "tahiti",   "talent",   "tango",
+    "tarzan",   "taxi",     "telex",    "tempo",    "tennis",   "texas",
+    "textile",  "theory",   "thermos",  "tiger",    "titanic",  "tokyo",
+    "tomato",   "topic",    "tornado",  "toronto",  "torpedo",  "total",
+    "totem",    "tourist",  "tractor",  "traffic",  "transit",  "trapeze",
+    "travel",   "tribal",   "trick",    "trident",  "trilogy",  "tripod",
+    "tropic",   "trumpet",  "tulip",    "tuna",     "turbo",    "twist",
+    "ultra",    "uniform",  "union",    "uranium",  "vacuum",   "valid",
+    "vampire",  "vanilla",  "vatican",  "velvet",   "ventura",  "venus",
+    "vertigo",  "veteran",  "victor",   "video",    "vienna",   "viking",
+    "village",  "vincent",  "violet",   "violin",   "virtual",  "virus",
+    "visa",     "vision",   "visitor",  "visual",   "vitamin",  "viva",
+    "vocal",    "vodka",    "volcano",  "voltage",  "volume",   "voyage",
+    "water",    "weekend",  "welcome",  "western",  "window",   "winter",
+    "wizard",   "wolf",     "world",    "xray",     "yankee",   "yoga",
+    "yogurt",   "yoyo",     "zebra",    "zero",     "zigzag",   "zipper",
+    "zodiac",   "zoom",     "abraham",  "action",   "address",  "alabama",
+    "alfred",   "almond",   "ammonia",  "analyze",  "annual",   "answer",
+    "apple",    "arena",    "armada",   "arsenal",  "atlanta",  "atomic",
+    "avenue",   "average",  "bagel",    "baker",    "ballet",   "bambino",
+    "bamboo",   "barbara",  "basket",   "bazaar",   "benefit",  "bicycle",
+    "bishop",   "blitz",    "bonjour",  "bottle",   "bridge",   "british",
+    "brother",  "brush",    "budget",   "cabaret",  "cadet",    "candle",
+    "capitan",  "capsule",  "career",   "cartoon",  "channel",  "chapter",
+    "cheese",   "circle",   "cobalt",   "cockpit",  "college",  "compass",
+    "comrade",  "condor",   "crimson",  "cyclone",  "darwin",   "declare",
+    "degree",   "delete",   "delphi",   "denver",   "desert",   "divide",
+    "dolby",    "domain",   "domingo",  "double",   "drink",    "driver",
+    "eagle",    "earth",    "echo",     "eclipse",  "editor",   "educate",
+    "edward",   "effect",   "electra",  "emerald",  "emotion",  "empire",
+    "empty",    "escape",   "eternal",  "evening",  "exhibit",  "expand",
+    "explore",  "extreme",  "ferrari",  "first",    "flag",     "folio",
+    "forget",   "forward",  "freedom",  "fresh",    "friday",   "fuji",
+    "galileo",  "garcia",   "genesis",  "gold",     "gravity",  "habitat",
+    "hamlet",   "harlem",   "helium",   "holiday",  "house",    "hunter",
+    "ibiza",    "iceberg",  "imagine",  "infant",   "isotope",  "jackson",
+    "jamaica",  "jasmine",  "java",     "jessica",  "judo",     "kitchen",
+    "lazarus",  "letter",   "license",  "lithium",  "loyal",    "lucky",
+    "magenta",  "mailbox",  "manual",   "marble",   "mary",     "maxwell",
+    "mayor",    "milk",     "monarch",  "monday",   "money",    "morning",
+    "mother",   "mystery",  "native",   "nectar",   "nelson",   "network",
+    "next",     "nikita",   "nobel",    "nobody",   "nominal",  "norway",
+    "nothing",  "number",   "october",  "office",   "oliver",   "opinion",
+    "option",   "order",    "outside",  "package",  "pancake",  "pandora",
+    "panther",  "papa",     "patient",  "pattern",  "pedro",    "pencil",
+    "people",   "phantom",  "philips",  "pioneer",  "pluto",    "podium",
+    "portal",   "potato",   "prize",    "process",  "protein",  "proxy",
+    "pump",     "pupil",    "python",   "quality",  "quarter",  "quiet",
+    "rabbit",   "radical",  "radius",   "rainbow",  "ralph",    "ramirez",
+    "ravioli",  "raymond",  "respect",  "respond",  "result",   "resume",
+    "retro",    "richard",  "right",    "risk",     "river",    "roger",
+    "roman",    "rondo",    "sabrina",  "salary",   "salsa",    "sample",
+    "samuel",   "saturn",   "savage",   "scarlet",  "scoop",    "scorpio",
+    "scratch",  "scroll",   "sector",   "serpent",  "shadow",   "shampoo",
+    "sharon",   "sharp",    "short",    "shrink",   "silence",  "silk",
+    "simple",   "slang",    "smart",    "smoke",    "snake",    "society",
+    "sonar",    "sonata",   "soprano",  "source",   "sparta",   "sphere",
+    "spider",   "sponsor",  "spring",   "acid",     "adios",    "agatha",
+    "alamo",    "alert",    "almanac",  "aloha",    "andrea",   "anita",
+    "arcade",   "aurora",   "avalon",   "baby",     "baggage",  "balloon",
+    "bank",     "basil",    "begin",    "biscuit",  "blue",     "bombay",
+    "brain",    "brenda",   "brigade",  "cable",    "carmen",   "cello",
+    "celtic",   "chariot",  "chrome",   "citrus",   "civil",    "cloud",
+    "common",   "compare",  "cool",     "copper",   "coral",    "crater",
+    "cubic",    "cupid",    "cycle",    "depend",   "door",     "dream",
+    "dynasty",  "edison",   "edition",  "enigma",   "equal",    "eric",
+    "event",    "evita",    "exodus",   "extend",   "famous",   "farmer",
+    "food",     "fossil",   "frog",     "fruit",    "geneva",   "gentle",
+    "george",   "giant",    "gilbert",  "gossip",   "gram",     "greek",
+    "grille",   "hammer",   "harvest",  "hazard",   "heaven",   "herbert",
+    "heroic",   "hexagon",  "husband",  "immune",   "inca",     "inch",
+    "initial",  "isabel",   "ivory",    "jason",    "jerome",   "joel",
+    "joshua",   "journal",  "judge",    "juliet",   "jump",     "justice",
+    "kimono",   "kinetic",  "leonid",   "lima",     "maze",     "medusa",
+    "member",   "memphis",  "michael",  "miguel",   "milan",    "mile",
+    "miller",   "mimic",    "mimosa",   "mission",  "monkey",   "moral",
+    "moses",    "mouse",    "nancy",    "natasha",  "nebula",   "nickel",
+    "nina",     "noise",    "orchid",   "oregano",  "origami",  "orinoco",
+    "orion",    "othello",  "paper",    "paprika",  "prelude",  "prepare",
+    "pretend",  "profit",   "promise",  "provide",  "puzzle",   "remote",
+    "repair",   "reply",    "rival",    "riviera",  "robin",    "rose",
+    "rover",    "rudolf",   "saga",     "sahara",   "scholar",  "shelter",
+    "ship",     "shoe",     "sigma",    "sister",   "sleep",    "smile",
+    "spain",    "spark",    "split",    "spray",    "square",   "stadium",
+    "star",     "storm",    "story",    "strange",  "stretch",  "stuart",
+    "subway",   "sugar",    "sulfur",   "summer",   "survive",  "sweet",
+    "swim",     "table",    "taboo",    "target",   "teacher",  "telecom",
+    "temple",   "tibet",    "ticket",   "tina",     "today",    "toga",
+    "tommy",    "tower",    "trivial",  "tunnel",   "turtle",   "twin",
+    "uncle",    "unicorn",  "unique",   "update",   "valery",   "vega",
+    "version",  "voodoo",   "warning",  "william",  "wonder",   "year",
+    "yellow",   "young",    "absent",   "absorb",   "accent",   "alfonso",
+    "alias",    "ambient",  "andy",     "anvil",    "appear",   "apropos",
+    "archer",   "ariel",    "armor",    "arrow",    "austin",   "avatar",
+    "axis",     "baboon",   "bahama",   "bali",     "balsa",    "bazooka",
+    "beach",    "beast",    "beatles",  "beauty",   "before",   "benny",
+    "betty",    "between",  "beyond",   "billy",    "bison",    "blast",
+    "bless",    "bogart",   "bonanza",  "book",     "border",   "brave",
+    "bread",    "break",    "broken",   "bucket",   "buenos",   "buffalo",
+    "bundle",   "button",   "buzzer",   "byte",     "caesar",   "camilla",
+    "canary",   "candid",   "carrot",   "cave",     "chant",    "child",
+    "choice",   "chris",    "cipher",   "clarion",  "clark",    "clever",
+    "cliff",    "clone",    "conan",    "conduct",  "congo",    "content",
+    "costume",  "cotton",   "cover",    "crack",    "current",  "danube",
+    "data",     "decide",   "desire",   "detail",   "dexter",   "dinner",
+    "dispute",  "donor",    "druid",    "drum",     "easy",     "eddie",
+    "enjoy",    "enrico",   "epoxy",    "erosion",  "except",   "exile",
+    "explain",  "fame",     "fast",     "father",   "felix",    "field",
+    "fiona",    "fire",     "fish",     "flame",    "flex",     "flipper",
+    "float",    "flood",    "floor",    "forbid",   "forever",  "fractal",
+    "frame",    "freddie",  "front",    "fuel",     "gallop",   "game",
+    "garbo",    "gate",     "gibson",   "ginger",   "giraffe",  "gizmo",
+    "glass",    "goblin",   "gopher",   "grace",    "gray",     "gregory",
+    "grid",     "griffin",  "ground",   "guest",    "gustav",   "gyro",
+    "hair",     "halt",     "harris",   "heart",    "heavy",    "herman",
+    "hippie",   "hobby",    "honey",    "hope",     "horse",    "hostel",
+    "hydro",    "imitate",  "info",     "ingrid",   "inside",   "invent",
+    "invest",   "invite",   "iron",     "ivan",     "james",    "jester",
+    "jimmy",    "join",     "joseph",   "juice",    "julius",   "july",
+    "justin",   "kansas",   "karl",     "kevin",    "kiwi",     "ladder",
+    "lake",     "laura",    "learn",    "legacy",   "legend",   "lesson",
+    "life",     "light",    "list",     "locate",   "lopez",    "lorenzo",
+    "love",     "lunch",    "malta",    "mammal",   "margo",    "marion",
+    "mask",     "match",    "mayday",   "meaning",  "mercy",    "middle",
+    "mike",     "mirror",   "modest",   "morph",    "morris",   "nadia",
+    "nato",     "navy",     "needle",   "neuron",   "never",    "newton",
+    "nice",     "night",    "nissan",   "nitro",    "nixon",    "north",
+    "oberon",   "octavia",  "ohio",     "olga",     "open",     "opus",
+    "orca",     "oval",     "owner",    "page",     "paint",    "palma",
+    "parade",   "parent",   "parole",   "paul",     "peace",    "pearl",
+    "perform",  "phoenix",  "phrase",   "pierre",   "pinball",  "place",
+    "plate",    "plato",    "plume",    "pogo",     "point",    "polite",
+    "polka",    "poncho",   "powder",   "prague",   "press",    "presto",
+    "pretty",   "prime",    "promo",    "quasi",    "quest",    "quick",
+    "quiz",     "quota",    "race",     "rachel",   "raja",     "ranger",
+    "region",   "remark",   "rent",     "reward",   "rhino",    "ribbon",
+    "rider",    "road",     "rodent",   "round",    "rubber",   "ruby",
+    "rufus",    "sabine",   "saddle",   "sailor",   "saint",    "salt",
+    "satire",   "scale",    "scuba",    "season",   "secure",   "shake",
+    "shallow",  "shannon",  "shave",    "shelf",    "sherman",  "shine",
+    "shirt",    "side",     "sinatra",  "sincere",  "size",     "slalom",
+    "slow",     "small",    "snow",     "sofia",    "song",     "sound",
+    "south",    "speech",   "spell",    "spend",    "spoon",    "stage",
+    "stamp",    "stand",    "state",    "stella",   "stick",    "sting",
+    "stock",    "store",    "sunday",   "sunset",   "support",  "sweden",
+    "swing",    "tape",     "think",    "thomas",   "tictac",   "time",
+    "toast",    "tobacco",  "tonight",  "torch",    "torso",    "touch",
+    "toyota",   "trade",    "tribune",  "trinity",  "triton",   "truck",
+    "trust",    "type",     "under",    "unit",     "urban",    "urgent",
+    "user",     "value",    "vendor",   "venice",   "verona",   "vibrate",
+    "virgo",    "visible",  "vista",    "vital",    "voice",    "vortex",
+    "waiter",   "watch",    "wave",     "weather",  "wedding",  "wheel",
+    "whiskey",  "wisdom",   "deal",     "null",     "nurse",    "quebec",
+    "reserve",  "reunion",  "roof",     "singer",   "verbal",   "amen",
+    "ego",      "fax",      "jet",      "job",      "rio",      "ski",
+    "yes",
+];
+
+#[inline]
+const fn cmp_bytes(a: &[u8], b: &[u8]) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i = 0;
+    while i < min_len {
+        if a[i] < b[i] {
+            return Ordering::Less;
+        }
+        if a[i] > b[i] {
+            return Ordering::Greater;
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        Ordering::Less
+    } else if a.len() > b.len() {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+// Compile-time validated, lexicographically sorted lookup table into `WORDS`.
+static SORTED_WORD_INDICES: [u16; WORDLIST_LEN] = {
+    let mut indices = [0u16; WORDLIST_LEN];
+    let mut i = 0;
+    while i < WORDLIST_LEN {
+        let word = WORDS[i].as_bytes();
+        if i < BASE as usize {
+            assert!(
+                word.len() >= 4 && word.len() <= MAX_WORD_LEN,
+                "base mnemonic words must be 4..=7 bytes"
+            );
+        } else {
+            assert!(word.len() == MIN_WORD_LEN, "24-bit remainder mnemonic words must be 3 bytes");
+        }
+        let mut j = 0;
+        while j < word.len() {
+            assert!(
+                word[j].is_ascii_lowercase(),
+                "mnemonic words must contain only lowercase ASCII letters"
+            );
+            j += 1;
+        }
+        indices[i] = i as u16;
+        i += 1;
+    }
+
+    let gaps = [701usize, 301, 132, 57, 23, 10, 4, 1];
+    let mut g = 0;
+    while g < gaps.len() {
+        let gap = gaps[g];
+        let mut idx = gap;
+        while idx < WORDLIST_LEN {
+            let temp = indices[idx];
+            let temp_bytes = WORDS[temp as usize].as_bytes();
+            let mut pos = idx;
+            while pos >= gap &&
+                matches!(
+                    cmp_bytes(WORDS[indices[pos - gap] as usize].as_bytes(), temp_bytes),
+                    Ordering::Greater
+                )
+            {
+                indices[pos] = indices[pos - gap];
+                pos -= gap;
+            }
+            indices[pos] = temp;
+            idx += 1;
+        }
+        g += 1;
+    }
+
+    let mut k = 0;
+    while k + 1 < WORDLIST_LEN {
+        let a = WORDS[indices[k] as usize].as_bytes();
+        let b = WORDS[indices[k + 1] as usize].as_bytes();
+        assert!(
+            matches!(cmp_bytes(a, b), Ordering::Less),
+            "duplicate or unsorted word in mnemonic dictionary"
+        );
+        k += 1;
+    }
+
+    indices
+};
+
+/// Error returned when an output slice is too small to hold mnemonic-encoded
+/// text.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
+#[display("output slice is too small for mnemonic encoding")]
+pub struct EncodeSliceError;
+
+/// Errors occurring during mnemonic decoding.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
+#[display(doc_comments)]
+pub enum DecodeError {
+    /// invalid byte {byte:#04x} in mnemonic string at offset {offset}.
+    InvalidByte {
+        /// Zero-based byte offset in the encoded input.
+        offset: usize,
+        /// Offending input byte (only `'a'..='z'` and `'-'` are valid).
+        byte: u8,
+    },
+
+    /// malformed hyphen separator in mnemonic string at offset {offset}.
+    InvalidSeparator {
+        /// Zero-based byte offset of the unexpected or missing hyphen.
+        offset: usize,
+    },
+
+    /// unrecognized mnemonic word at offset {offset}.
+    UnrecognizedWord {
+        /// Zero-based byte offset where the unrecognized word starts.
+        offset: usize,
+    },
+
+    /// 24-bit remainder word at offset {offset} outside the third position of a
+    /// word triple.
+    UnexpectedRemainderWord {
+        /// Zero-based byte offset of the misplaced 3-letter remainder word.
+        offset: usize,
+    },
+
+    /// trailing mnemonic word at offset {offset} after a 24-bit remainder
+    /// group.
+    DataPastRemainder {
+        /// Zero-based byte offset of the extra word following a 24-bit
+        /// remainder.
+        offset: usize,
+    },
+
+    /// non-canonical 32-bit word triple overflowing `u32::MAX` at offset
+    /// {offset}.
+    InvalidGroupValue {
+        /// Zero-based byte offset of the third word in the overflowing triple.
+        offset: usize,
+    },
+
+    /// non-canonical trailing remainder value overflowing {bits}-bit range at
+    /// offset {offset}.
+    InvalidRemainderValue {
+        /// Bit width of the trailing group (`8`, `16`, or `24`).
+        bits: u8,
+        /// Zero-based byte offset of the final word in the trailing group.
+        offset: usize,
+    },
+}
+
+/// Errors occurring when decoding a mnemonic string into a caller-provided
+/// slice.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error, From)]
+#[display(doc_comments)]
+pub enum DecodeSliceError {
+    /// invalid mnemonic input.
+    #[from]
+    #[display(inner)]
+    Decode(DecodeError),
+
+    /// output slice is too small for decoded mnemonic data.
+    OutputSliceTooSmall,
+}
+
+#[inline]
+const fn subslice(bytes: &[u8], start: usize, end: usize) -> &[u8] {
+    bytes.split_at(end).0.split_at(start).1
+}
+
+#[inline]
+const fn word_index_bytes(word: &[u8]) -> Option<u16> {
+    if word.len() < MIN_WORD_LEN || word.len() > MAX_WORD_LEN {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = WORDLIST_LEN;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let idx = SORTED_WORD_INDICES[mid];
+        match cmp_bytes(WORDS[idx as usize].as_bytes(), word) {
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+            Ordering::Equal => return Some(idx),
+        }
+    }
+    None
+}
+
+/// Looks up `word` in [`WORDS`], returning its zero-based dictionary index
+/// (`0..1633`) if present.
+#[must_use]
+pub const fn word_index(word: &str) -> Option<u16> { word_index_bytes(word.as_bytes()) }
+
+/// Computes the exact number of mnemonic words required to encode `raw_len`
+/// bytes.
+#[must_use]
+pub const fn word_count(raw_len: usize) -> usize { (raw_len / 4) * 3 + (raw_len % 4) }
+
+#[inline]
+const fn encode_chunk(chunk: &[u8]) -> (usize, [&'static str; 3]) {
+    match *chunk {
+        [b0] => (1, [WORDS[b0 as usize], "", ""]),
+        [b0, b1] => {
+            let x = u16::from_le_bytes([b0, b1]) as u32;
+            let w0 = WORDS[(x % BASE) as usize];
+            let w1 = WORDS[(x / BASE) as usize];
+            (2, [w0, w1, ""])
+        }
+        [b0, b1, b2] => {
+            let x = u32::from_le_bytes([b0, b1, b2, 0]);
+            let w0 = WORDS[(x % BASE) as usize];
+            let w1 = WORDS[((x / BASE) % BASE) as usize];
+            let w2 = WORDS[(BASE + x / BASE_SQ) as usize];
+            (3, [w0, w1, w2])
+        }
+        [b0, b1, b2, b3] => {
+            let x = u32::from_le_bytes([b0, b1, b2, b3]);
+            let w0 = WORDS[(x % BASE) as usize];
+            let w1 = WORDS[((x / BASE) % BASE) as usize];
+            let w2 = WORDS[(x / BASE_SQ) as usize];
+            (3, [w0, w1, w2])
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Computes the exact ASCII byte length of the mnemonic encoding of `input`, or
+/// `None` on `usize` overflow.
+#[must_use]
+pub const fn encoded_len(input: &[u8]) -> Option<usize> {
+    let mut total = 0usize;
+    let mut offset = 0usize;
+    while offset < input.len() {
+        if offset > 0 {
+            let Some(t) = total.checked_add(2) else {
+                return None;
+            };
+            total = t;
+        }
+        let rem = input.len() - offset;
+        let chunk_len = if rem < 4 { rem } else { 4 };
+        let (count, words) = encode_chunk(subslice(input, offset, offset + chunk_len));
+        let mut w = 0;
+        while w < count {
+            let sep = if w > 0 { 1 } else { 0 };
+            let Some(t) = total.checked_add(words[w].len() + sep) else {
+                return None;
+            };
+            total = t;
+            w += 1;
+        }
+        offset += chunk_len;
+    }
+    Some(total)
+}
+
+/// Computes the tight upper bound on the encoded byte length for `raw_len`
+/// input bytes, or `None` on `usize` overflow.
+#[must_use]
+pub const fn max_encoded_len(raw_len: usize) -> Option<usize> {
+    if raw_len == 0 {
+        return Some(0);
+    }
+    let groups = raw_len / 4;
+    let rem = raw_len % 4;
+    let rem_bytes = match rem {
+        0 => 0,
+        1 => MAX_WORD_LEN,
+        2 => MAX_WORD_LEN * 2 + 1,
+        _ => MAX_WORD_LEN * 2 + MIN_WORD_LEN + 2,
+    };
+    let total_groups = groups + if rem > 0 { 1 } else { 0 };
+    let Some(group_bytes) = groups.checked_mul(TRIPLE_MAX_LEN) else {
+        return None;
+    };
+    let Some(sep_bytes) = (total_groups - 1).checked_mul(2) else {
+        return None;
+    };
+    let Some(with_rem) = group_bytes.checked_add(rem_bytes) else {
+        return None;
+    };
+    with_rem.checked_add(sep_bytes)
+}
+
+/// Computes the tight maximum decoded byte length for `enc_len` mnemonic ASCII
+/// bytes.
+#[must_use]
+pub const fn max_decoded_len(enc_len: usize) -> usize {
+    if enc_len == 0 {
+        return 0;
+    }
+    let mut groups = enc_len / 16;
+    let mut rem = (enc_len % 16) + 2;
+    if rem >= 16 {
+        groups += 1;
+        rem -= 16;
+    }
+    let tail = match rem {
+        0..=5 => 0,
+        6..=10 => 1,
+        11..=14 => 2,
+        _ => 3,
+    };
+    groups * 4 + tail
+}
+
+/// Encodes `input` into `output`, returning the written ASCII subslice as a
+/// `&str`.
+///
+/// # Errors
+///
+/// Returns [`EncodeSliceError`] if `output` is shorter than [`encoded_len`].
+pub const fn encode_slice<'o>(
+    input: &[u8],
+    output: &'o mut [u8],
+) -> Result<&'o str, EncodeSliceError> {
+    let Some(out_len) = encoded_len(input) else {
+        return Err(EncodeSliceError);
+    };
+    if output.len() < out_len {
+        return Err(EncodeSliceError);
+    }
+
+    let mut offset = 0usize;
+    let mut o = 0usize;
+    while offset < input.len() {
+        if offset > 0 {
+            output[o] = b'-';
+            output[o + 1] = b'-';
+            o += 2;
+        }
+        let rem = input.len() - offset;
+        let chunk_len = if rem < 4 { rem } else { 4 };
+        let (count, words) = encode_chunk(subslice(input, offset, offset + chunk_len));
+        let mut w = 0;
+        while w < count {
+            if w > 0 {
+                output[o] = b'-';
+                o += 1;
+            }
+            let wb = words[w].as_bytes();
+            let mut k = 0;
+            while k < wb.len() {
+                output[o + k] = wb[k];
+                k += 1;
+            }
+            o += wb.len();
+            w += 1;
+        }
+        offset += chunk_len;
+    }
+
+    match core::str::from_utf8(output.split_at(out_len).0) {
+        Ok(s) => Ok(s),
+        Err(_) => unreachable!(),
+    }
+}
+
+/// Encodes `input` into a newly allocated mnemonic [`String`].
+#[must_use]
+pub fn encode(input: impl AsRef<[u8]>) -> String {
+    let bytes = input.as_ref();
+    let out_len = encoded_len(bytes).expect("mnemonic encoded length overflows usize");
+    let mut buf = vec![0u8; out_len];
+    encode_slice(bytes, &mut buf).expect("buffer is exact encoded length");
+    String::from_utf8(buf).expect("mnemonic dictionary is valid ASCII")
+}
+
+/// Encodes `input` into a newly allocated mnemonic [`String`].
+#[must_use]
+pub fn to_string(input: impl AsRef<[u8]>) -> String { encode(input) }
+
+const fn decode_core(input: &[u8], mut output: Option<&mut [u8]>) -> Result<usize, DecodeError> {
+    if input.is_empty() {
+        return Ok(0);
+    }
+
+    if input[0] == b'-' {
+        return Err(DecodeError::InvalidSeparator { offset: 0 });
+    }
+    if !input[0].is_ascii_lowercase() {
+        return Err(DecodeError::InvalidByte {
+            offset: 0,
+            byte: input[0],
+        });
+    }
+
+    let mut pos = 0usize;
+    let mut word_num = 0usize;
+    let mut out_pos = 0usize;
+    let mut acc = 0u32;
+    let mut state = 0u8;
+    let mut last_word_offset;
+
+    loop {
+        let word_offset = pos;
+        pos += 1;
+        while pos < input.len() && input[pos].is_ascii_lowercase() {
+            pos += 1;
+        }
+        if pos < input.len() && input[pos] != b'-' {
+            return Err(DecodeError::InvalidByte {
+                offset: pos,
+                byte: input[pos],
+            });
+        }
+
+        let Some(idx) = word_index_bytes(subslice(input, word_offset, pos)) else {
+            return Err(DecodeError::UnrecognizedWord {
+                offset: word_offset,
+            });
+        };
+        let index = idx as u32;
+
+        if state == 3 {
+            return Err(DecodeError::DataPastRemainder {
+                offset: word_offset,
+            });
+        }
+        if index >= BASE && state != 2 {
+            return Err(DecodeError::UnexpectedRemainderWord {
+                offset: word_offset,
+            });
+        }
+
+        match state {
+            0 => {
+                acc = index;
+                state = 1;
+            }
+            1 => {
+                acc += index * BASE;
+                state = 2;
+            }
+            2 if index >= BASE => {
+                let val = acc + (index - BASE) * BASE_SQ;
+                if val > 0x00FF_FFFF {
+                    return Err(DecodeError::InvalidRemainderValue {
+                        bits: 24,
+                        offset: word_offset,
+                    });
+                }
+                acc = val;
+                state = 3;
+            }
+            2 => {
+                let Some(hi) = index.checked_mul(BASE_SQ) else {
+                    return Err(DecodeError::InvalidGroupValue {
+                        offset: word_offset,
+                    });
+                };
+                let Some(val) = acc.checked_add(hi) else {
+                    return Err(DecodeError::InvalidGroupValue {
+                        offset: word_offset,
+                    });
+                };
+                let [b0, b1, b2, b3] = val.to_le_bytes();
+                if let Some(ref mut buf) = output {
+                    buf[out_pos] = b0;
+                    buf[out_pos + 1] = b1;
+                    buf[out_pos + 2] = b2;
+                    buf[out_pos + 3] = b3;
+                }
+                out_pos += 4;
+                acc = 0;
+                state = 0;
+            }
+            _ => unreachable!(),
+        }
+
+        last_word_offset = word_offset;
+        word_num += 1;
+
+        if pos == input.len() {
+            break;
+        }
+
+        let expected_hyphens = if word_num.is_multiple_of(3) { 2 } else { 1 };
+        let sep_start = pos;
+        while pos < input.len() && input[pos] == b'-' {
+            pos += 1;
+        }
+        let actual_hyphens = pos - sep_start;
+
+        if actual_hyphens > expected_hyphens {
+            return Err(DecodeError::InvalidSeparator {
+                offset: sep_start + expected_hyphens,
+            });
+        }
+        if pos == input.len() {
+            return Err(DecodeError::InvalidSeparator { offset: sep_start });
+        }
+        if !input[pos].is_ascii_lowercase() {
+            return Err(DecodeError::InvalidByte {
+                offset: pos,
+                byte: input[pos],
+            });
+        }
+        if actual_hyphens < expected_hyphens {
+            return Err(DecodeError::InvalidSeparator { offset: sep_start });
+        }
+    }
+
+    match state {
+        0 => {}
+        1 => {
+            if acc > 0xFF {
+                return Err(DecodeError::InvalidRemainderValue {
+                    bits: 8,
+                    offset: last_word_offset,
+                });
+            }
+            if let Some(ref mut buf) = output {
+                buf[out_pos] = acc as u8;
+            }
+            out_pos += 1;
+        }
+        2 => {
+            if acc > 0xFFFF {
+                return Err(DecodeError::InvalidRemainderValue {
+                    bits: 16,
+                    offset: last_word_offset,
+                });
+            }
+            let [b0, b1, ..] = acc.to_le_bytes();
+            if let Some(ref mut buf) = output {
+                buf[out_pos] = b0;
+                buf[out_pos + 1] = b1;
+            }
+            out_pos += 2;
+        }
+        3 => {
+            let [b0, b1, b2, _] = acc.to_le_bytes();
+            if let Some(ref mut buf) = output {
+                buf[out_pos] = b0;
+                buf[out_pos + 1] = b1;
+                buf[out_pos + 2] = b2;
+            }
+            out_pos += 3;
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(out_pos)
+}
+
+/// Validates `input` as canonical mnemonic text and returns its exact decoded
+/// byte length.
+///
+/// # Errors
+///
+/// Returns [`DecodeError`] if `input` is malformed or non-canonical.
+pub const fn decoded_len(input: &[u8]) -> Result<usize, DecodeError> { decode_core(input, None) }
+
+/// Decodes canonical mnemonic `input` into `output`, returning the written byte
+/// subslice.
+///
+/// Leaves `output` completely unmodified on any error.
+///
+/// # Errors
+///
+/// Returns [`DecodeSliceError::Decode`] if `input` is malformed or
+/// non-canonical, or [`DecodeSliceError::OutputSliceTooSmall`] if `input` is
+/// valid mnemonic text whose decoded representation exceeds `output.len()`.
+pub const fn decode_slice<'o>(
+    input: &[u8],
+    output: &'o mut [u8],
+) -> Result<&'o [u8], DecodeSliceError> {
+    let out_len = match decoded_len(input) {
+        Ok(len) => len,
+        Err(err) => return Err(DecodeSliceError::Decode(err)),
+    };
+    if output.len() < out_len {
+        return Err(DecodeSliceError::OutputSliceTooSmall);
+    }
+    if out_len == 0 {
+        return Ok(output.split_at(0).0);
+    }
+    match decode_core(input, Some(output)) {
+        Ok(written) => Ok(output.split_at(written).0),
+        Err(_) => unreachable!(),
+    }
+}
+
+/// Decodes canonical mnemonic `input` into a newly allocated [`Vec<u8>`].
+///
+/// # Errors
+///
+/// Returns [`DecodeError`] if `input` contains invalid characters, malformed
+/// separators, unrecognized words, misplaced remainder words, or non-canonical
+/// integer values.
+pub fn decode(input: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
+    let bytes = input.as_ref();
+    let mut buf = vec![0u8; max_decoded_len(bytes.len())];
+    let written = decode_core(bytes, Some(&mut buf))?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Stack-allocated, zero-allocation three-word mnemonic for a 4-byte (`u32`)
+/// value.
+#[must_use]
+#[derive(Copy, Clone)]
+pub struct WordTriple {
+    buf: [u8; TRIPLE_MAX_LEN],
+    len: u8,
+}
+
+impl WordTriple {
+    /// Encodes a 4-byte little-endian value into a stack-allocated three-word
+    /// mnemonic.
+    pub const fn encode(bytes: [u8; 4]) -> Self {
+        let mut buf = [0u8; TRIPLE_MAX_LEN];
+        let len = match encode_slice(&bytes, &mut buf) {
+            Ok(s) => s.len() as u8,
+            Err(_) => unreachable!(),
+        };
+        Self { buf, len }
+    }
+
+    /// Encodes `value` (in little-endian byte order) into a stack-allocated
+    /// three-word mnemonic.
+    pub const fn from_u32_le(value: u32) -> Self { Self::encode(value.to_le_bytes()) }
+
+    /// Returns the encoded mnemonic as a `&str`.
+    #[must_use]
+    pub const fn as_str(&self) -> &str {
+        match core::str::from_utf8(self.as_bytes()) {
+            Ok(s) => s,
+            Err(_) => unreachable!(),
+        }
+    }
+
+    /// Returns the encoded mnemonic ASCII bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8] { self.buf.split_at(self.len as usize).0 }
+
+    /// Returns the byte length of this encoded three-word mnemonic (`14..=23`).
+    #[must_use]
+    pub const fn len(&self) -> usize { self.len as usize }
+
+    /// Returns `false` because a 4-byte mnemonic always contains three
+    /// non-empty words.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool { self.len == 0 }
+}
+
+impl Deref for WordTriple {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target { self.as_str() }
+}
+
+impl AsRef<str> for WordTriple {
+    fn as_ref(&self) -> &str { self.as_str() }
+}
+
+impl AsRef<[u8]> for WordTriple {
+    fn as_ref(&self) -> &[u8] { self.as_bytes() }
+}
+
+impl PartialEq for WordTriple {
+    fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }
+}
+
+impl Eq for WordTriple {}
+
+impl PartialOrd for WordTriple {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+
+impl Ord for WordTriple {
+    fn cmp(&self, other: &Self) -> Ordering { self.as_str().cmp(other.as_str()) }
+}
+
+impl Hash for WordTriple {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.as_str().hash(state); }
+}
+
+impl Debug for WordTriple {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { Debug::fmt(self.as_str(), f) }
+}
+
+impl Display for WordTriple {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+}
+
+/// Zero-allocation [`Display`] adapter for formatting byte slices as mnemonic
+/// word sequences.
+#[must_use]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct MnemonicDisplay<'a> {
+    data: &'a [u8],
+}
+
+impl Display for MnemonicDisplay<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        for (group_idx, chunk) in self.data.chunks(4).enumerate() {
+            if group_idx > 0 {
+                f.write_str("--")?;
+            }
+            let (count, words) = encode_chunk(chunk);
+            for (w_idx, word) in words[..count].iter().enumerate() {
+                if w_idx > 0 {
+                    f.write_str("-")?;
+                }
+                f.write_str(word)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Wraps `data` in a zero-allocation [`MnemonicDisplay`] formatter.
+pub const fn display(data: &[u8]) -> MnemonicDisplay<'_> { MnemonicDisplay { data } }
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::*;
+
+    use super::*;
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn classic_vectors_and_streaming_display() {
+        let bytes = [101, 2, 240, 6, 108, 11, 20, 97];
+        let expected = "digital-apollo-aroma--rival-artist-rebel";
+        assert_eq!(encode(bytes), expected);
+        assert_eq!(to_string(bytes), expected);
+        assert_eq!(display(&bytes).to_string(), expected);
+        assert_eq!(decode(expected).expect("valid 8-byte vector"), bytes);
+
+        let bytes_24 = [0x01, 0xE2, 0x40];
+        let expected_24 = "consul-quiet-fax";
+        assert_eq!(encode(bytes_24), expected_24);
+        assert_eq!(display(&bytes_24).to_string(), expected_24);
+        assert_eq!(decode(expected_24).expect("valid 24-bit vector"), bytes_24);
+
+        assert_eq!(encode(b""), "");
+        assert_eq!(display(b"").to_string(), "");
+        assert_eq!(decode("").expect("empty mnemonic"), b"");
+        assert_eq!(word_count(0), 0);
+        assert_eq!(max_encoded_len(0), Some(0));
+        assert_eq!(max_decoded_len(0), 0);
+
+        for len in 0..=140 {
+            let input: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i * 53 + 19) & 0xFF).expect("masked to u8"))
+                .collect();
+            let enc = encode(&input);
+            assert_eq!(display(&input).to_string(), enc);
+            assert_eq!(encoded_len(&input), Some(enc.len()));
+            assert!(enc.len() <= max_encoded_len(len).expect("no overflow"));
+            assert_eq!(decoded_len(enc.as_bytes()), Ok(len));
+            assert!(len <= max_decoded_len(enc.len()));
+            assert_eq!(decode(&enc).expect("round-trip"), input);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn const_codec_and_word_triple() {
+        const TRIPLE: WordTriple = WordTriple::encode([0xBD, 0x8E, 0x9F, 0xE9]);
+        const DEC: [u8; 4] = {
+            let mut out = [0u8; 4];
+            match decode_slice(TRIPLE.as_bytes(), &mut out) {
+                Ok(_) => out,
+                Err(_) => panic!("const decode failed"),
+            }
+        };
+        assert_eq!(DEC, [0xBD, 0x8E, 0x9F, 0xE9]);
+        assert!(!TRIPLE.is_empty());
+        assert_eq!(TRIPLE.len(), TRIPLE.as_str().len());
+        assert_eq!(TRIPLE.to_string(), encode([0xBD, 0x8E, 0x9F, 0xE9]));
+        assert_eq!(format!("{TRIPLE:?}"), format!("{:?}", TRIPLE.as_str()));
+        assert_eq!(TRIPLE, WordTriple::from_u32_le(u32::from_le_bytes([0xBD, 0x8E, 0x9F, 0xE9])));
+        assert!(WordTriple::encode([0, 0, 0, 0]) < WordTriple::encode([1, 0, 0, 0]));
+
+        const IDX_ACADEMY: Option<u16> = word_index("academy");
+        const IDX_YES: Option<u16> = word_index("yes");
+        const IDX_NONE: Option<u16> = word_index("notaword");
+        assert_eq!(IDX_ACADEMY, Some(0));
+        assert_eq!(IDX_YES, Some(1632));
+        assert_eq!(IDX_NONE, None);
+
+        for (i, &w) in WORDS.iter().enumerate() {
+            assert_eq!(word_index(w), Some(u16::try_from(i).expect("fits u16")));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn boundary_bijection_checks() {
+        // Exhaustive 8-bit round-trip
+        for b in 0u8..=u8::MAX {
+            let enc = encode([b]);
+            assert_eq!(enc, WORDS[b as usize]);
+            assert_eq!(decode(&enc).expect("valid 8-bit"), [b]);
+        }
+
+        // Key 16-bit boundaries
+        for v in [0u16, 1, 255, 256, 1625, 1626, 3251, 3252, u16::MAX - 1, u16::MAX] {
+            let raw = v.to_le_bytes();
+            let enc = encode(raw);
+            assert_eq!(decode(&enc).expect("valid 16-bit"), raw);
+        }
+
+        // Key 24-bit boundaries (including max 0xFFFFFF = 6 * 1626^2 + 913_959)
+        for v in [
+            0u32,
+            1,
+            1625,
+            1626,
+            BASE_SQ - 1,
+            BASE_SQ,
+            6 * BASE_SQ - 1,
+            6 * BASE_SQ,
+            0x00FF_FFFE,
+            0x00FF_FFFF,
+        ] {
+            let [b0, b1, b2, _] = v.to_le_bytes();
+            let raw = [b0, b1, b2];
+            let enc = encode(raw);
+            assert_eq!(decode(&enc).expect("valid 24-bit"), raw);
+        }
+
+        // Key 32-bit boundaries (including u32::MAX = 1624 * 1626^2 +
+        // 1_312_671)
+        for v in [0u32, 1, BASE_SQ - 1, BASE_SQ, 1624 * BASE_SQ, u32::MAX - 1, u32::MAX] {
+            let raw = v.to_le_bytes();
+            let enc = encode(raw);
+            assert_eq!(decode(&enc).expect("valid 32-bit"), raw);
+        }
+
+        // Tightness of `max_decoded_len` using shortest 4-letter base word
+        // "adam" (index 4) and 3-letter remainder word "ego" (index 1626).
+        assert_eq!(max_decoded_len("adam".len()), 1);
+        assert_eq!(max_decoded_len("adam-adam".len()), 2);
+        assert_eq!(max_decoded_len("adam-adam-ego".len()), 3);
+        assert_eq!(max_decoded_len("adam-adam-adam".len()), 4);
+        assert_eq!(max_decoded_len("adam-adam-adam--adam".len()), 5);
+        assert_eq!(max_decoded_len("adam-adam-adam--adam-adam".len()), 6);
+        assert_eq!(max_decoded_len("adam-adam-adam--adam-adam-ego".len()), 7);
+        assert_eq!(max_decoded_len("adam-adam-adam--adam-adam-adam".len()), 8);
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn strict_canonical_rejections_and_slice_bounds() {
+        // 8-bit remainder overflow: index 256 > 0xFF
+        assert_eq!(
+            decode(WORDS[256]),
+            Err(DecodeError::InvalidRemainderValue { bits: 8, offset: 0 })
+        );
+
+        // 16-bit remainder overflow: 65_536 = 496 + 40 * 1626 > 0xFFFF
+        let overflow_16 = format!("{}-{}", WORDS[496], WORDS[40]);
+        assert_eq!(
+            decode(&overflow_16),
+            Err(DecodeError::InvalidRemainderValue {
+                bits: 16,
+                offset: WORDS[496].len() + 1,
+            })
+        );
+
+        // 24-bit remainder overflow (upstream bug regression):
+        // 0xFFFFFF + 1 = 16_777_216 = 6 * 1626^2 + 913_960; 913_960 = 148 + 562
+        // * 1626
+        let overflow_24_edge = format!("{}-{}-yes", WORDS[148], WORDS[562]);
+        assert_eq!(
+            decode(&overflow_24_edge),
+            Err(DecodeError::InvalidRemainderValue {
+                bits: 24,
+                offset: WORDS[148].len() + 1 + WORDS[562].len() + 1,
+            })
+        );
+        assert_eq!(
+            decode("zoom-zoom-yes"),
+            Err(DecodeError::InvalidRemainderValue {
+                bits: 24,
+                offset: 10,
+            })
+        );
+
+        // 32-bit group overflow: index 1625 ("amen") in 3rd slot, and index
+        // 1624 ("verbal") with low = 1_312_672 = 492 + 807 * 1626
+        assert_eq!(
+            decode("academy-academy-amen"),
+            Err(DecodeError::InvalidGroupValue { offset: 16 })
+        );
+        let overflow_32_edge = format!("{}-{}-verbal", WORDS[492], WORDS[807]);
+        assert_eq!(
+            decode(&overflow_32_edge),
+            Err(DecodeError::InvalidGroupValue {
+                offset: WORDS[492].len() + 1 + WORDS[807].len() + 1,
+            })
+        );
+
+        // Misplaced 24-bit remainder word and trailing data past 24-bit
+        // remainder
+        assert_eq!(decode("ego"), Err(DecodeError::UnexpectedRemainderWord { offset: 0 }));
+        assert_eq!(decode("academy-ego"), Err(DecodeError::UnexpectedRemainderWord { offset: 8 }));
+        assert_eq!(
+            decode("consul-quiet-fax--academy"),
+            Err(DecodeError::DataPastRemainder { offset: 18 })
+        );
+
+        // Unrecognized words
+        assert_eq!(decode("aa"), Err(DecodeError::UnrecognizedWord { offset: 0 }));
+        assert_eq!(decode("notaword"), Err(DecodeError::UnrecognizedWord { offset: 0 }));
+        assert_eq!(decode("academy-notaword"), Err(DecodeError::UnrecognizedWord { offset: 8 }));
+
+        // Malformed hyphen separators
+        assert_eq!(decode("-"), Err(DecodeError::InvalidSeparator { offset: 0 }));
+        assert_eq!(decode("-academy"), Err(DecodeError::InvalidSeparator { offset: 0 }));
+        assert_eq!(decode("academy-"), Err(DecodeError::InvalidSeparator { offset: 7 }));
+        assert_eq!(decode("academy--acrobat"), Err(DecodeError::InvalidSeparator { offset: 8 }));
+        assert_eq!(
+            decode("digital-apollo-aroma-rival-artist-rebel"),
+            Err(DecodeError::InvalidSeparator { offset: 20 })
+        );
+        assert_eq!(
+            decode("digital-apollo-aroma---rival-artist-rebel"),
+            Err(DecodeError::InvalidSeparator { offset: 22 })
+        );
+        assert_eq!(
+            decode("digital-apollo-aroma--"),
+            Err(DecodeError::InvalidSeparator { offset: 20 })
+        );
+
+        // Invalid bytes (uppercase, punctuation, whitespace, NUL, non-ASCII)
+        assert_eq!(
+            decode("Academy"),
+            Err(DecodeError::InvalidByte {
+                offset: 0,
+                byte: b'A',
+            })
+        );
+        assert_eq!(
+            decode("academy:acrobat"),
+            Err(DecodeError::InvalidByte {
+                offset: 7,
+                byte: b':',
+            })
+        );
+        assert_eq!(
+            decode("academy acrobat"),
+            Err(DecodeError::InvalidByte {
+                offset: 7,
+                byte: b' ',
+            })
+        );
+        assert_eq!(
+            decode("academy-:"),
+            Err(DecodeError::InvalidByte {
+                offset: 8,
+                byte: b':',
+            })
+        );
+        assert_eq!(
+            decode(b"acad\xFFmy"),
+            Err(DecodeError::InvalidByte {
+                offset: 4,
+                byte: 0xFF,
+            })
+        );
+
+        // Slice bounds checks & output immutability on error
+        let mut tiny_enc = [0u8; 5];
+        assert_eq!(encode_slice(&[0], &mut tiny_enc), Err(EncodeSliceError));
+
+        let mut tiny_dec = [0xAAu8; 3];
+        assert_eq!(
+            decode_slice(b"academy-academy-academy", &mut tiny_dec),
+            Err(DecodeSliceError::OutputSliceTooSmall)
+        );
+        assert_eq!(tiny_dec, [0xAAu8; 3], "output slice untouched on overflow");
+
+        assert_eq!(
+            decode_slice(b"academy:academy-academy", &mut tiny_dec),
+            Err(DecodeSliceError::Decode(DecodeError::InvalidByte {
+                offset: 7,
+                byte: b':',
+            }))
+        );
+        assert_eq!(tiny_dec, [0xAAu8; 3], "output slice untouched on decode error");
+    }
+}

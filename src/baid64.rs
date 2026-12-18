@@ -24,14 +24,13 @@
 
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};
-use std::io;
 
 use amplify::ascii::{AsciiError, AsciiPrintable, AsciiStr, astr};
-use amplify::io::ConfinedWriter;
 use amplify::{Display, Error, From};
 use cypherhash::{Sha256, sha256};
 
 use crate::base64::{self, Alphabet, DecodeSliceError, Engine, Padding};
+use crate::mnemonic::{self, WordTriple};
 
 /// Minimum allowed byte length for a Baid64 identifier payload.
 pub const ID_MIN_LEN: usize = 4;
@@ -162,7 +161,7 @@ pub trait DisplayBaid64<const LEN: usize = 32> {
 
     /// Computes and returns the three-word mnemonic checksum string for this
     /// identifier.
-    fn to_baid64_mnemonic(&self) -> String { self.display_baid64().mnemonic }
+    fn to_baid64_mnemonic(&self) -> String { self.display_baid64().mnemonic().to_owned() }
 
     /// Constructs a [`Baid64Display`] wrapper configured with this type's
     /// constants.
@@ -196,7 +195,7 @@ pub trait DisplayBaid64<const LEN: usize = 32> {
 }
 
 /// Errors occurring during Baid64 string parsing.
-#[derive(Debug, Display, Error, From)]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Display, Error, From)]
 #[display(doc_comments)]
 pub enum Baid64ParseError {
     /// input length {len} exceeds maximum allowed Baid64 length {max}.
@@ -230,7 +229,7 @@ pub enum Baid64ParseError {
     /// invalid mnemonic checksum encoding.
     #[from]
     #[display(inner)]
-    InvalidMnemonic(mnemonic::Error),
+    InvalidMnemonic(mnemonic::DecodeError),
 
     /// invalid Base64 payload encoding.
     #[from]
@@ -242,18 +241,20 @@ pub enum Baid64ParseError {
 }
 
 fn decode_mnemonic_checksum(sfx: &str, orig: &str) -> Result<[u8; 4], Baid64ParseError> {
-    let mut writer = ConfinedWriter::<io::Cursor<[u8; 4]>, 4, 4>::new(io::Cursor::new([0u8; 4]));
-    match mnemonic::decode(sfx, &mut writer) {
-        Ok(_) => {}
-        Err(mnemonic::Error::Io(_)) => {
+    let mut out = [0u8; 4];
+    let decoded = match mnemonic::decode_slice(sfx.as_bytes(), &mut out) {
+        Ok(slice) => slice,
+        Err(mnemonic::DecodeSliceError::Decode(err)) => {
+            return Err(Baid64ParseError::InvalidMnemonic(err));
+        }
+        Err(mnemonic::DecodeSliceError::OutputSliceTooSmall) => {
             return Err(Baid64ParseError::InvalidMnemonicLen(orig.to_owned()));
         }
-        Err(err) => return Err(Baid64ParseError::InvalidMnemonic(err)),
+    };
+    if decoded.len() != 4 {
+        return Err(Baid64ParseError::InvalidMnemonicLen(orig.to_owned()));
     }
-    let cursor = writer
-        .try_release()
-        .map_err(|_| Baid64ParseError::InvalidMnemonicLen(orig.to_owned()))?;
-    Ok(cursor.into_inner())
+    Ok(out)
 }
 
 fn verify_checksum(
@@ -395,13 +396,13 @@ where
 /// Configurable formatter wrapper for Baid64-encoded payloads.
 #[must_use]
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug)]
 pub struct Baid64Display<const LEN: usize = 32> {
     hri: &'static str,
     chunking: bool,
     chunk_first: usize,
     chunk_len: usize,
-    mnemonic: String,
+    mnemonic: WordTriple,
     prefix: bool,
     suffix: bool,
     embed_checksum: bool,
@@ -418,7 +419,7 @@ impl<const LEN: usize> Baid64Display<LEN> {
     /// with a zero `chunk_first` or `chunk_len`. Fails at compile time if `LEN`
     /// is outside <code>[ID_MIN_LEN]..=[ID_MAX_LEN]</code>.
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
-    pub fn with(
+    pub const fn with(
         hri: &'static str,
         payload: [u8; LEN],
         chunking: bool,
@@ -436,8 +437,8 @@ impl<const LEN: usize> Baid64Display<LEN> {
         }
         assert!(
             is_valid_hri(hri),
-            "invalid Baid64 HRI `{hri}`: must be 1..={HRI_MAX_LEN} printable non-whitespace ASCII \
-             bytes without `#` or leading/trailing `:`"
+            "invalid Baid64 HRI: must be 1..=16 printable non-whitespace ASCII bytes without `#` \
+             or leading/trailing `:`"
         );
         assert!(
             !chunking || (chunk_first > 0 && chunk_len > 0),
@@ -445,7 +446,7 @@ impl<const LEN: usize> Baid64Display<LEN> {
         );
 
         let checksum = check(hri, &payload);
-        let mnemonic = mnemonic::to_string(checksum);
+        let mnemonic = WordTriple::encode(checksum);
 
         Self {
             hri,
@@ -463,7 +464,7 @@ impl<const LEN: usize> Baid64Display<LEN> {
 
     /// Constructs a minimal [`Baid64Display`] with prefix, chunking, mnemonic,
     /// and embedded checksum disabled (defaulting chunk sizes to `8` and `7`).
-    pub fn new(hri: &'static str, payload: [u8; LEN]) -> Self {
+    pub const fn new(hri: &'static str, payload: [u8; LEN]) -> Self {
         Self::with(hri, payload, false, 8, 7, false, false, false)
     }
 
@@ -737,6 +738,13 @@ mod tests {
 
         let obj = TestBaid64 { payload };
         assert_eq!(obj.to_baid64_mnemonic(), expected_mnemonic);
+
+        const CONST_DISPLAY: Baid64Display<32> = Baid64Display::new("testHRI", [1; 32])
+            .use_hri()
+            .use_chunking()
+            .use_mnemonic()
+            .embed_checksum();
+        assert_eq!(CONST_DISPLAY, display);
     }
 
     #[test]
@@ -977,7 +985,8 @@ mod tests {
             Err(Baid64ParseError::InputTooLong { len: 10_000, .. })
         ));
 
-        // Mnemonic underflow (< 4 bytes) and overflow (> 4 bytes)
+        // Mnemonic underflow (< 4 bytes), overflow (> 4 bytes), and
+        // non-canonical separators/remainders.
         let short_mnemo = mnemonic::to_string([0x01, 0x02]);
         let long_mnemo = mnemonic::to_string([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
         assert!(matches!(
@@ -992,6 +1001,22 @@ mod tests {
             TestBaid64::from_baid64_str(&format!("{b64}#{long_mnemo}")),
             Err(Baid64ParseError::InvalidMnemonicLen(_))
         ));
+        for bad_mnemo in [
+            "academy:acrobat:active",
+            "-academy-acrobat-active",
+            "academy-acrobat-active-",
+            "academy--acrobat-active",
+            "academy acrobat active",
+            "zoom-zoom-yes",
+        ] {
+            assert!(
+                matches!(
+                    TestBaid64::from_baid64_str(&format!("{b64}#{bad_mnemo}")),
+                    Err(Baid64ParseError::InvalidMnemonic(_))
+                ),
+                "expected InvalidMnemonic for {bad_mnemo}"
+            );
+        }
 
         // Base64 padding `=` and wrong payload byte length must be rejected.
         assert!(matches!(
