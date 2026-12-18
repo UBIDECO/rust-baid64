@@ -22,14 +22,17 @@
 //! URL- and chunking-safe Base64 encoding for fixed-size identifiers, extended
 //! with human-readable identifiers (HRI) and mnemonic checksums.
 
+#[cfg(feature = "alloc")]
+use alloc::borrow::ToOwned;
+#[cfg(feature = "alloc")]
+use alloc::string::{String, ToString};
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};
 
-use amplify::ascii::{AsciiError, AsciiPrintable, AsciiStr, astr};
-use amplify::{Display, Error, From};
+use amplify_str::{AsciiError, AsciiPrintable, AsciiStr, astr};
 use cypherhash::{Sha256, sha256};
 
-use crate::base64::{self, Alphabet, DecodeSliceError, Engine, Padding};
+use crate::base64::{Alphabet, DecodeError, DecodeSliceError, Engine, Padding};
 use crate::mnemonic::{self, WordTriple};
 
 /// Minimum allowed byte length for a Baid64 identifier payload.
@@ -69,14 +72,6 @@ const _: () = {
         i += 1;
     }
 };
-
-/// Maximum payload length handled entirely on the stack without heap
-/// allocation.
-const STACK_MAX_PAYLOAD_LEN: usize = 64;
-const STACK_RAW_BUF_LEN: usize = STACK_MAX_PAYLOAD_LEN + 4;
-const STACK_ENC_BUF_LEN: usize = encoded_b64_len(STACK_RAW_BUF_LEN);
-const STACK_CLEAN_BUF_LEN: usize = max_baid64_str_len(STACK_MAX_PAYLOAD_LEN);
-const STACK_DEC_BUF_LEN: usize = Engine::max_decoded_len(STACK_CLEAN_BUF_LEN);
 
 const fn encoded_b64_len(raw_len: usize) -> usize {
     match ENGINE.encoded_len(raw_len) {
@@ -157,10 +152,20 @@ pub trait DisplayBaid64<const LEN: usize = 32> {
 
     /// Formats the identifier as a Baid64 [`String`] using the trait's default
     /// display settings.
+    #[cfg(feature = "alloc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
     fn to_baid64_string(&self) -> String { self.display_baid64().to_string() }
+
+    /// Computes and returns the three-word mnemonic checksum [`WordTriple`] for
+    /// this identifier without heap allocation.
+    fn baid64_mnemonic(&self) -> WordTriple {
+        WordTriple::encode(check(Self::HRI, &self.to_baid64_payload()))
+    }
 
     /// Computes and returns the three-word mnemonic checksum string for this
     /// identifier.
+    #[cfg(feature = "alloc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
     fn to_baid64_mnemonic(&self) -> String { self.display_baid64().mnemonic().to_owned() }
 
     /// Constructs a [`Baid64Display`] wrapper configured with this type's
@@ -195,10 +200,9 @@ pub trait DisplayBaid64<const LEN: usize = 32> {
 }
 
 /// Errors occurring during Baid64 string parsing.
-#[derive(Clone, Eq, PartialEq, Hash, Debug, Display, Error, From)]
-#[display(doc_comments)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum Baid64ParseError {
-    /// input length {len} exceeds maximum allowed Baid64 length {max}.
+    /// input length `{len}` exceeds maximum allowed Baid64 length `{max}`.
     InputTooLong {
         /// Actual byte length of the input string.
         len: usize,
@@ -207,40 +211,122 @@ pub enum Baid64ParseError {
     },
 
     /// invalid ASCII character in Baid64 string.
-    #[from]
-    #[display(inner)]
     Ascii(AsciiError),
 
-    /// invalid human-readable prefix in {0} ({1} is expected).
-    InvalidHri(String, &'static str),
+    /// invalid human-readable prefix of length `{found_len}` (`{expected}` is
+    /// expected).
+    InvalidHri {
+        /// Expected HRI prefix defined by the target type.
+        expected: &'static str,
+        /// Byte length of the unexpected HRI prefix found before `':'`.
+        found_len: usize,
+    },
 
-    /// invalid chunking hyphens in {0}.
-    InvalidChunking(String),
+    /// invalid chunking hyphen in Baid64 string at offset `{offset}`.
+    InvalidChunking {
+        /// Zero-based byte offset of the malformed hyphen in the input string.
+        offset: usize,
+    },
 
-    /// invalid length of identifier {0}.
-    InvalidLen(String),
+    /// invalid decoded payload length `{actual}` bytes (expected `{expected}`
+    /// bytes, with optional 4-byte embedded checksum).
+    InvalidLen {
+        /// Expected raw payload byte length (`LEN`).
+        expected: usize,
+        /// Actual decoded byte length before checksum validation.
+        actual: usize,
+    },
 
-    /// invalid checksum value in {0} - expected {1:#x} while found {2:#x}.
-    InvalidChecksum(String, u32, u32),
+    /// invalid checksum value - expected `{expected:#x}` while found
+    /// `{found:#x}`.
+    InvalidChecksum {
+        /// Expected 32-bit little-endian checksum computed from HRI and
+        /// payload.
+        expected: u32,
+        /// Checksum value found in the parsed string.
+        found: u32,
+    },
 
-    /// invalid length of mnemonic in {0}.
-    InvalidMnemonicLen(String),
+    /// invalid mnemonic checksum length of `{len}` bytes (expected `4` bytes).
+    InvalidMnemonicLen {
+        /// Decoded byte length of the mnemonic checksum suffix.
+        len: usize,
+    },
 
     /// invalid mnemonic checksum encoding.
-    #[from]
-    #[display(inner)]
     InvalidMnemonic(mnemonic::DecodeError),
 
     /// invalid Base64 payload encoding.
-    #[from]
-    #[display(inner)]
-    Base64(base64::DecodeError),
+    Base64(DecodeError),
 
-    /// invalid Baid64 payload - {0}
-    InvalidPayload(String),
+    /// Baid64 payload failed type-specific validation.
+    InvalidPayload,
 }
 
-fn decode_mnemonic_checksum(sfx: &str, orig: &str) -> Result<[u8; 4], Baid64ParseError> {
+impl Display for Baid64ParseError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InputTooLong { len, max } => {
+                write!(f, "input length {len} exceeds maximum allowed Baid64 length {max}")
+            }
+            Self::Ascii(err) => Display::fmt(err, f),
+            Self::InvalidHri {
+                expected,
+                found_len,
+            } => {
+                write!(
+                    f,
+                    "invalid human-readable prefix of length {found_len} ({expected} is expected)"
+                )
+            }
+            Self::InvalidChunking { offset } => {
+                write!(f, "invalid chunking hyphen in Baid64 string at offset {offset}")
+            }
+            Self::InvalidLen { expected, actual } => {
+                write!(
+                    f,
+                    "invalid decoded payload length {actual} bytes (expected {expected} or {} \
+                     bytes)",
+                    expected + 4
+                )
+            }
+            Self::InvalidChecksum { expected, found } => {
+                write!(f, "invalid checksum value - expected {expected:#x} while found {found:#x}")
+            }
+            Self::InvalidMnemonicLen { len } => {
+                write!(f, "invalid mnemonic checksum length of {len} bytes (expected 4 bytes)")
+            }
+            Self::InvalidMnemonic(err) => Display::fmt(err, f),
+            Self::Base64(err) => Display::fmt(err, f),
+            Self::InvalidPayload => f.write_str("Baid64 payload failed type-specific validation"),
+        }
+    }
+}
+
+impl Error for Baid64ParseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Ascii(err) => Some(err),
+            Self::InvalidMnemonic(err) => Some(err),
+            Self::Base64(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<AsciiError> for Baid64ParseError {
+    fn from(err: AsciiError) -> Self { Self::Ascii(err) }
+}
+
+impl From<mnemonic::DecodeError> for Baid64ParseError {
+    fn from(err: mnemonic::DecodeError) -> Self { Self::InvalidMnemonic(err) }
+}
+
+impl From<DecodeError> for Baid64ParseError {
+    fn from(err: DecodeError) -> Self { Self::Base64(err) }
+}
+
+fn decode_mnemonic_checksum(sfx: &str) -> Result<[u8; 4], Baid64ParseError> {
     let mut out = [0u8; 4];
     let decoded = match mnemonic::decode_slice(sfx.as_bytes(), &mut out) {
         Ok(slice) => slice,
@@ -248,27 +334,40 @@ fn decode_mnemonic_checksum(sfx: &str, orig: &str) -> Result<[u8; 4], Baid64Pars
             return Err(Baid64ParseError::InvalidMnemonic(err));
         }
         Err(mnemonic::DecodeSliceError::OutputSliceTooSmall) => {
-            return Err(Baid64ParseError::InvalidMnemonicLen(orig.to_owned()));
+            let len = mnemonic::decoded_len(sfx.as_bytes())?;
+            return Err(Baid64ParseError::InvalidMnemonicLen { len });
         }
     };
     if decoded.len() != 4 {
-        return Err(Baid64ParseError::InvalidMnemonicLen(orig.to_owned()));
+        return Err(Baid64ParseError::InvalidMnemonicLen { len: decoded.len() });
     }
     Ok(out)
 }
 
-fn verify_checksum(
-    found: Option<[u8; 4]>,
-    expected: u32,
-    orig: &str,
-) -> Result<(), Baid64ParseError> {
+fn verify_checksum(found: Option<[u8; 4]>, expected: u32) -> Result<(), Baid64ParseError> {
     if let Some(bytes) = found {
         let actual = u32::from_le_bytes(bytes);
         if actual != expected {
-            return Err(Baid64ParseError::InvalidChecksum(orig.to_owned(), expected, actual));
+            return Err(Baid64ParseError::InvalidChecksum {
+                expected,
+                found: actual,
+            });
         }
     }
     Ok(())
+}
+
+fn adjust_decode_error(err: DecodeError, quantum_start: usize) -> DecodeError {
+    match err {
+        DecodeError::InvalidByte { offset, byte } => DecodeError::InvalidByte {
+            offset: quantum_start + offset,
+            byte,
+        },
+        DecodeError::TrailingBits { offset } => DecodeError::TrailingBits {
+            offset: quantum_start + offset,
+        },
+        other => other,
+    }
 }
 
 /// Trait for parsing fixed-size identifiers from Baid64 string representations.
@@ -307,89 +406,131 @@ where
             });
         }
 
-        // Reject control characters, ANSI escape sequences, and non-ASCII bytes
-        // before copying any substring into error values.
+        // Reject control characters, ANSI escape sequences, and non-ASCII
+        // bytes.
         AsciiStr::<AsciiPrintable>::try_from_str(s)?;
-
-        let orig = s;
 
         let (s, sfx) = match s.split_once('#') {
             Some((rest, sfx)) => (rest, Some(sfx)),
             None => (s, None),
         };
 
-        let s = if let Some((hri, rest)) = s.rsplit_once(':') {
+        let (body_offset, body) = if let Some((hri, rest)) = s.rsplit_once(':') {
             if hri != Self::HRI {
-                return Err(Baid64ParseError::InvalidHri(orig.to_owned(), Self::HRI));
+                return Err(Baid64ParseError::InvalidHri {
+                    expected: Self::HRI,
+                    found_len: hri.len(),
+                });
             }
-            rest
+            (hri.len() + 1, rest)
         } else {
-            s
+            (0, s)
         };
 
-        let mnemonic_checksum = sfx
-            .map(|sfx| decode_mnemonic_checksum(sfx, orig))
-            .transpose()?;
+        let mnemonic_checksum = sfx.map(decode_mnemonic_checksum).transpose()?;
 
-        let mut stack_clean = [0u8; STACK_CLEAN_BUF_LEN];
-        let heap_clean: Vec<u8>;
-        let b64_bytes: &[u8] = if s.contains('-') {
-            if s.starts_with('-') || s.ends_with('-') || s.contains("--") {
-                return Err(Baid64ParseError::InvalidChunking(orig.to_owned()));
-            }
-            if s.len() <= STACK_CLEAN_BUF_LEN {
-                let mut len = 0;
-                for &b in s.as_bytes() {
-                    if b != b'-' {
-                        stack_clean[len] = b;
-                        len += 1;
-                    }
-                }
-                &stack_clean[..len]
-            } else {
-                heap_clean = s.bytes().filter(|&b| b != b'-').collect();
-                &heap_clean
-            }
-        } else {
-            s.as_bytes()
-        };
+        let body_bytes = body.as_bytes();
+        if body_bytes.first() == Some(&b'-') {
+            return Err(Baid64ParseError::InvalidChunking {
+                offset: body_offset,
+            });
+        }
+        if let Some(pos) = body_bytes.windows(2).position(|w| w == b"--") {
+            return Err(Baid64ParseError::InvalidChunking {
+                offset: body_offset + pos + 1,
+            });
+        }
+        if body_bytes.last() == Some(&b'-') {
+            return Err(Baid64ParseError::InvalidChunking {
+                offset: body_offset + body_bytes.len() - 1,
+            });
+        }
 
-        let mut stack_dec = [0u8; STACK_DEC_BUF_LEN];
-        let heap_dec: Vec<u8>;
-        let data: &[u8] = if LEN <= STACK_MAX_PAYLOAD_LEN && b64_bytes.len() <= STACK_CLEAN_BUF_LEN
-        {
-            match ENGINE.decode_slice(b64_bytes, &mut stack_dec) {
-                Ok(decoded) => decoded,
-                Err(DecodeSliceError::Decode(err)) => {
-                    return Err(Baid64ParseError::Base64(err));
-                }
-                Err(DecodeSliceError::OutputSliceTooSmall) => {
-                    return Err(Baid64ParseError::InvalidLen(orig.to_owned()));
-                }
-            }
-        } else {
-            heap_dec = ENGINE.decode(b64_bytes)?;
-            &heap_dec
-        };
-
-        if data.len() != LEN && data.len() != LEN + 4 {
-            return Err(Baid64ParseError::InvalidLen(orig.to_owned()));
+        let stripped_len = body_bytes.iter().filter(|&&b| b != b'-').count();
+        if stripped_len == 0 {
+            return Err(Baid64ParseError::InvalidLen {
+                expected: LEN,
+                actual: 0,
+            });
+        }
+        if stripped_len % 4 == 1 {
+            return Err(Baid64ParseError::Base64(DecodeError::InvalidLength(stripped_len)));
         }
 
         let mut payload = [0u8; LEN];
-        payload.copy_from_slice(&data[..LEN]);
+        let mut embedded_buf = [0u8; 4];
+        let mut total_dec = 0usize;
 
-        let embedded_checksum = if let [c0, c1, c2, c3] = data[LEN..] {
-            Some([c0, c1, c2, c3])
-        } else {
-            None
-        };
+        let mut q = [0u8; 4];
+        let mut q_len = 0usize;
+        let mut quantum_start = 0usize;
+        let mut dec3 = [0u8; 3];
+
+        for &b in body_bytes {
+            if b == b'-' {
+                continue;
+            }
+            q[q_len] = b;
+            q_len += 1;
+            if q_len == 4 {
+                let decoded = ENGINE
+                    .decode_slice(&q, &mut dec3)
+                    .map_err(|err| match err {
+                        DecodeSliceError::Decode(e) => {
+                            Baid64ParseError::Base64(adjust_decode_error(e, quantum_start))
+                        }
+                        DecodeSliceError::OutputSliceTooSmall => {
+                            unreachable!("4 Base64 chars always decode to 3 bytes")
+                        }
+                    })?;
+                for &byte in decoded {
+                    if total_dec < LEN {
+                        payload[total_dec] = byte;
+                    } else if total_dec < LEN + 4 {
+                        embedded_buf[total_dec - LEN] = byte;
+                    }
+                    total_dec += 1;
+                }
+                quantum_start += 4;
+                q_len = 0;
+            }
+        }
+
+        if q_len > 0 {
+            let decoded = ENGINE
+                .decode_slice(&q[..q_len], &mut dec3)
+                .map_err(|err| match err {
+                    DecodeSliceError::Decode(e) => {
+                        Baid64ParseError::Base64(adjust_decode_error(e, quantum_start))
+                    }
+                    DecodeSliceError::OutputSliceTooSmall => {
+                        unreachable!("2 or 3 Base64 chars always decode to <= 2 bytes")
+                    }
+                })?;
+            for &byte in decoded {
+                if total_dec < LEN {
+                    payload[total_dec] = byte;
+                } else if total_dec < LEN + 4 {
+                    embedded_buf[total_dec - LEN] = byte;
+                }
+                total_dec += 1;
+            }
+        }
+
+        if total_dec != LEN && total_dec != LEN + 4 {
+            return Err(Baid64ParseError::InvalidLen {
+                expected: LEN,
+                actual: total_dec,
+            });
+        }
+
+        let embedded_checksum = (total_dec == LEN + 4).then_some(embedded_buf);
 
         let expected = u32::from_le_bytes(check(Self::HRI, &payload));
-        verify_checksum(embedded_checksum, expected, orig)?;
-        verify_checksum(mnemonic_checksum, expected, orig)?;
+        verify_checksum(embedded_checksum, expected)?;
+        verify_checksum(mnemonic_checksum, expected)?;
 
-        Self::try_from(payload).map_err(|e| Baid64ParseError::InvalidPayload(e.to_string()))
+        Self::try_from(payload).map_err(|_| Baid64ParseError::InvalidPayload)
     }
 }
 
@@ -525,6 +666,9 @@ impl<const LEN: usize> Baid64Display<LEN> {
     #[must_use]
     pub const fn mnemonic(&self) -> &str { self.mnemonic.as_str() }
 
+    /// Returns the stack-allocated three-word mnemonic checksum.
+    pub const fn mnemonic_triple(&self) -> WordTriple { self.mnemonic }
+
     /// Returns the raw 4-byte checksum.
     #[must_use]
     pub const fn checksum(&self) -> [u8; 4] { self.checksum }
@@ -534,54 +678,77 @@ impl<const LEN: usize> Baid64Display<LEN> {
     pub const fn payload(&self) -> [u8; LEN] { self.payload }
 }
 
+struct ChunkedWriter<'a, 'b> {
+    f: &'a mut Formatter<'b>,
+    chunking: bool,
+    rem_in_chunk: usize,
+    chunk_len: usize,
+}
+
+impl<'a, 'b> ChunkedWriter<'a, 'b> {
+    fn new(f: &'a mut Formatter<'b>, chunking: bool, chunk_first: usize, chunk_len: usize) -> Self {
+        let first = if chunk_first > 0 {
+            chunk_first
+        } else {
+            chunk_len
+        };
+        Self {
+            f,
+            chunking: chunking && chunk_len > 0,
+            rem_in_chunk: first,
+            chunk_len,
+        }
+    }
+
+    fn write_b64(&mut self, mut s: &str) -> fmt::Result {
+        if !self.chunking {
+            return self.f.write_str(s);
+        }
+        while !s.is_empty() {
+            if self.rem_in_chunk == 0 {
+                self.f.write_str("-")?;
+                self.rem_in_chunk = self.chunk_len;
+            }
+            let take = s.len().min(self.rem_in_chunk);
+            let (head, tail) = s.split_at(take);
+            self.f.write_str(head)?;
+            self.rem_in_chunk -= take;
+            s = tail;
+        }
+        Ok(())
+    }
+}
+
 impl<const LEN: usize> Display for Baid64Display<LEN> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         if self.prefix != f.sign_minus() {
             write!(f, "{}:", self.hri)?;
         }
 
-        let mut enc_buf = [0u8; STACK_ENC_BUF_LEN];
-        let heap_str: String;
-        let s: &str = if LEN <= STACK_MAX_PAYLOAD_LEN {
-            let mut raw = [0u8; STACK_RAW_BUF_LEN];
-            raw[..LEN].copy_from_slice(&self.payload);
-            let raw_len = if self.embed_checksum {
-                raw[LEN..LEN + 4].copy_from_slice(&self.checksum);
-                LEN + 4
-            } else {
-                LEN
-            };
-            ENGINE
-                .encode_slice(&raw[..raw_len], &mut enc_buf)
-                .expect("stack buffer is sized for LEN <= STACK_MAX_PAYLOAD_LEN")
-        } else {
-            let mut raw = Vec::with_capacity(LEN + usize::from(self.embed_checksum) * 4);
-            raw.extend_from_slice(&self.payload);
-            if self.embed_checksum {
-                raw.extend_from_slice(&self.checksum);
-            }
-            heap_str = ENGINE.encode(raw);
-            &heap_str
-        };
+        let mut writer = ChunkedWriter::new(f, self.chunking, self.chunk_first, self.chunk_len);
+        let mut enc_buf = [0u8; 128];
+        let full_triplets = (LEN / 3) * 3;
+        for chunk in self.payload[..full_triplets].chunks(96) {
+            let s = ENGINE
+                .encode_slice(chunk, &mut enc_buf)
+                .expect("96 bytes always fit in 128 Base64 characters");
+            writer.write_b64(s)?;
+        }
 
-        if self.chunking && self.chunk_len > 0 {
-            let first_len = if self.chunk_first > 0 {
-                self.chunk_first
-            } else {
-                self.chunk_len
-            };
-            if let Some((first, mut rest)) = s.split_at_checked(first_len) {
-                f.write_str(first)?;
-                while !rest.is_empty() {
-                    let (chunk, rem) = rest.split_at_checked(self.chunk_len).unwrap_or((rest, ""));
-                    write!(f, "-{chunk}")?;
-                    rest = rem;
-                }
-            } else {
-                f.write_str(s)?;
-            }
+        let rem = LEN - full_triplets;
+        let mut tail = [0u8; 6];
+        tail[..rem].copy_from_slice(&self.payload[full_triplets..]);
+        let tail_len = if self.embed_checksum {
+            tail[rem..rem + 4].copy_from_slice(&self.checksum);
+            rem + 4
         } else {
-            f.write_str(s)?;
+            rem
+        };
+        if tail_len > 0 {
+            let s = ENGINE
+                .encode_slice(&tail[..tail_len], &mut enc_buf)
+                .expect("up to 6 bytes always fit in 8 Base64 characters");
+            writer.write_b64(s)?;
         }
 
         if self.suffix != f.alternate() {
@@ -602,9 +769,50 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug, Clone, PartialEq, Eq, From)]
+    struct StackStr<const N: usize> {
+        buf: [u8; N],
+        len: usize,
+    }
+
+    impl<const N: usize> StackStr<N> {
+        const fn new() -> Self {
+            Self {
+                buf: [0; N],
+                len: 0,
+            }
+        }
+
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.buf[..self.len]).expect("valid UTF-8")
+        }
+    }
+
+    impl<const N: usize> Write for StackStr<N> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let bytes = s.as_bytes();
+            let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
+            self.buf
+                .get_mut(self.len..end)
+                .ok_or(fmt::Error)?
+                .copy_from_slice(bytes);
+            self.len = end;
+            Ok(())
+        }
+    }
+
+    fn format_display<const N: usize>(value: impl Display) -> StackStr<N> {
+        let mut out = StackStr::new();
+        write!(&mut out, "{value}").expect("stack buffer fits formatted output");
+        out
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct TestBaid64 {
         payload: [u8; 32],
+    }
+
+    impl From<[u8; 32]> for TestBaid64 {
+        fn from(payload: [u8; 32]) -> Self { Self { payload } }
     }
 
     impl DisplayBaid64<32> for TestBaid64 {
@@ -629,9 +837,16 @@ mod tests {
         fn from_str(s: &str) -> Result<Self, Self::Err> { Self::from_baid64_str(s) }
     }
 
-    #[derive(Debug, Display, Error)]
-    #[display("all-zero payload is forbidden")]
+    #[derive(Debug)]
     struct ZeroPayloadError;
+
+    impl Display for ZeroPayloadError {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            f.write_str("all-zero payload is forbidden")
+        }
+    }
+
+    impl Error for ZeroPayloadError {}
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct NonZeroId([u8; 8]);
@@ -662,8 +877,12 @@ mod tests {
 
     impl FromBaid64Str<8> for NonZeroId {}
 
-    #[derive(Debug, Clone, PartialEq, Eq, From)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct LargeId([u8; 128]);
+
+    impl From<[u8; 128]> for LargeId {
+        fn from(value: [u8; 128]) -> Self { Self(value) }
+    }
 
     impl DisplayBaid64<128> for LargeId {
         const HRI: &'static str = "large";
@@ -683,8 +902,9 @@ mod tests {
         let hri = "testHRI";
         let payload: [u8; 32] = core::array::from_fn(|i| u8::try_from(i).expect("index fits u8"));
 
-        let mut combined = Vec::from(sha256(hri.as_bytes()));
-        combined.extend_from_slice(&payload);
+        let mut combined = [0u8; 64];
+        combined[..32].copy_from_slice(&sha256(hri.as_bytes()));
+        combined[32..].copy_from_slice(&payload);
         let sha_result = sha256(&combined);
         let expected = [sha_result[0], sha_result[1], sha_result[2], sha_result[3]];
         assert_eq!(expected, [0xBD, 0x8E, 0x9F, 0xE9]);
@@ -733,11 +953,12 @@ mod tests {
         let expected_checksum = check(hri, &payload);
         assert_eq!(display.checksum(), expected_checksum);
 
-        let expected_mnemonic = mnemonic::to_string(expected_checksum);
-        assert_eq!(display.mnemonic(), expected_mnemonic);
+        let expected_mnemonic = WordTriple::encode(expected_checksum);
+        assert_eq!(display.mnemonic(), expected_mnemonic.as_str());
+        assert_eq!(display.mnemonic_triple(), expected_mnemonic);
 
         let obj = TestBaid64 { payload };
-        assert_eq!(obj.to_baid64_mnemonic(), expected_mnemonic);
+        assert_eq!(obj.baid64_mnemonic(), expected_mnemonic);
 
         const CONST_DISPLAY: Baid64Display<32> = Baid64Display::new("testHRI", [1; 32])
             .use_hri()
@@ -754,20 +975,33 @@ mod tests {
         let payload: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF];
         let display = Baid64Display::with(hri, payload, false, 8, 7, true, true, true);
 
-        let mut encoded_payload = payload.to_vec();
-        encoded_payload.extend(display.checksum);
-        let encoded_str = ENGINE.encode(encoded_payload);
-        let expected_full = format!("{hri}:{encoded_str}#{}", display.mnemonic);
+        let mut raw = [0u8; 8];
+        raw[..4].copy_from_slice(&payload);
+        raw[4..].copy_from_slice(&display.checksum);
+        let mut enc_buf = [0u8; 16];
+        let encoded_str = ENGINE.encode_slice(&raw, &mut enc_buf).expect("fits");
 
-        let mut formatted = String::new();
-        write!(&mut formatted, "{display}").expect("in-memory formatting cannot fail");
-        assert_eq!(formatted, expected_full);
-        assert_eq!(display.to_string(), expected_full);
+        let mut expected_full = StackStr::<64>::new();
+        write!(&mut expected_full, "{hri}:{encoded_str}#{}", display.mnemonic).expect("fits");
+
+        assert_eq!(format_display::<64>(display).as_str(), expected_full.as_str());
 
         // Minus flag toggles prefix; alternate flag toggles mnemonic suffix.
-        assert_eq!(format!("{display:-}"), format!("{encoded_str}#{}", display.mnemonic));
-        assert_eq!(format!("{display:#}"), format!("{hri}:{encoded_str}"));
-        assert_eq!(format!("{display:-#}"), encoded_str);
+        let mut minus_buf = StackStr::<64>::new();
+        write!(&mut minus_buf, "{display:-}").expect("fits");
+        let mut expected_minus = StackStr::<64>::new();
+        write!(&mut expected_minus, "{encoded_str}#{}", display.mnemonic).expect("fits");
+        assert_eq!(minus_buf.as_str(), expected_minus.as_str());
+
+        let mut alt_buf = StackStr::<64>::new();
+        write!(&mut alt_buf, "{display:#}").expect("fits");
+        let mut expected_alt = StackStr::<64>::new();
+        write!(&mut expected_alt, "{hri}:{encoded_str}").expect("fits");
+        assert_eq!(alt_buf.as_str(), expected_alt.as_str());
+
+        let mut both_buf = StackStr::<64>::new();
+        write!(&mut both_buf, "{display:-#}").expect("fits");
+        assert_eq!(both_buf.as_str(), encoded_str);
     }
 
     #[test]
@@ -776,35 +1010,49 @@ mod tests {
         let hri = "testHRI";
         let payload: [u8; 32] = [2; 32];
         let checksum = check(hri, &payload);
-        let mnemonic_str = mnemonic::to_string(checksum);
+        let mnemonic_triple = WordTriple::encode(checksum);
 
-        let mut encoded_payload = payload.to_vec();
-        encoded_payload.extend(checksum);
-        let encoded_str = ENGINE.encode(&encoded_payload);
-        let encoded_str_without_checksum = ENGINE.encode(payload);
+        let mut encoded_payload = [0u8; 36];
+        encoded_payload[..32].copy_from_slice(&payload);
+        encoded_payload[32..].copy_from_slice(&checksum);
 
-        let baid64_str = format!("{hri}:{encoded_str}#{mnemonic_str}");
-        let parsed =
-            TestBaid64::from_baid64_str(&baid64_str).expect("Failed to parse Baid64 string");
+        let mut enc_buf = [0u8; 64];
+        let mut enc_no_csum_buf = [0u8; 64];
+        let encoded_str = ENGINE
+            .encode_slice(&encoded_payload, &mut enc_buf)
+            .expect("fits");
+        let encoded_str_without_checksum = ENGINE
+            .encode_slice(&payload, &mut enc_no_csum_buf)
+            .expect("fits");
+
+        let mut baid64_str = StackStr::<128>::new();
+        write!(&mut baid64_str, "{hri}:{encoded_str}#{mnemonic_triple}").expect("fits");
+        let parsed = TestBaid64::from_baid64_str(baid64_str.as_str())
+            .expect("Failed to parse Baid64 string");
         assert_eq!(parsed.payload, payload);
 
         // Incorrect HRI
-        let bad_hri_str = format!("wrongHRI:{encoded_str}#{mnemonic_str}");
-        match TestBaid64::from_baid64_str(&bad_hri_str) {
-            Err(Baid64ParseError::InvalidHri(orig, expected)) => {
-                assert_eq!(orig, bad_hri_str);
+        let mut bad_hri_str = StackStr::<128>::new();
+        write!(&mut bad_hri_str, "wrongHRI:{encoded_str}#{mnemonic_triple}").expect("fits");
+        match TestBaid64::from_baid64_str(bad_hri_str.as_str()) {
+            Err(Baid64ParseError::InvalidHri {
+                expected,
+                found_len,
+            }) => {
                 assert_eq!(expected, "testHRI");
+                assert_eq!(found_len, "wrongHRI".len());
             }
             other => panic!("Expected InvalidHri error, got {other:?}"),
         }
 
         // Incorrect mnemonic checksum without embedded checksum
         let bad_checksum = [0x00, 0x00, 0x00, 0x00];
-        let bad_mnemonic = mnemonic::to_string(bad_checksum);
-        let bad_baid64_str = format!("{hri}:{encoded_str_without_checksum}#{bad_mnemonic}");
-        match TestBaid64::from_baid64_str(&bad_baid64_str) {
-            Err(Baid64ParseError::InvalidChecksum(orig, expected, found)) => {
-                assert_eq!(orig, bad_baid64_str);
+        let bad_mnemonic = WordTriple::encode(bad_checksum);
+        let mut bad_baid64_str = StackStr::<128>::new();
+        write!(&mut bad_baid64_str, "{hri}:{encoded_str_without_checksum}#{bad_mnemonic}")
+            .expect("fits");
+        match TestBaid64::from_baid64_str(bad_baid64_str.as_str()) {
+            Err(Baid64ParseError::InvalidChecksum { expected, found }) => {
                 assert_eq!(u32::from_le_bytes(checksum), expected);
                 assert_eq!(u32::from_le_bytes(bad_checksum), found);
             }
@@ -812,21 +1060,24 @@ mod tests {
         }
 
         // Invalid Base64 length (len % 4 == 1)
-        let invalid_base64_str = format!("{hri}:invalidbase64#{mnemonic_str}");
+        let mut invalid_base64_str = StackStr::<128>::new();
+        write!(&mut invalid_base64_str, "{hri}:invalidbase64#{mnemonic_triple}").expect("fits");
         assert!(matches!(
-            TestBaid64::from_baid64_str(&invalid_base64_str),
-            Err(Baid64ParseError::Base64(_))
+            TestBaid64::from_baid64_str(invalid_base64_str.as_str()),
+            Err(Baid64ParseError::Base64(DecodeError::InvalidLength(13)))
         ));
 
         // Missing HRI
-        let missing_hri_str = format!("{encoded_str}#{mnemonic_str}");
-        let parsed =
-            TestBaid64::from_baid64_str(&missing_hri_str).expect("Failed to parse without HRI");
+        let mut missing_hri_str = StackStr::<128>::new();
+        write!(&mut missing_hri_str, "{encoded_str}#{mnemonic_triple}").expect("fits");
+        let parsed = TestBaid64::from_baid64_str(missing_hri_str.as_str())
+            .expect("Failed to parse without HRI");
         assert_eq!(parsed.payload, payload);
 
         // Missing both checksums
-        let no_checksum_str = format!("{hri}:{encoded_str_without_checksum}");
-        let parsed = TestBaid64::from_baid64_str(&no_checksum_str)
+        let mut no_checksum_str = StackStr::<128>::new();
+        write!(&mut no_checksum_str, "{hri}:{encoded_str_without_checksum}").expect("fits");
+        let parsed = TestBaid64::from_baid64_str(no_checksum_str.as_str())
             .expect("Failed to parse without checksum");
         assert_eq!(parsed.payload, payload);
     }
@@ -837,24 +1088,31 @@ mod tests {
         let test_obj = TestBaid64 {
             payload: [0x42; 32],
         };
-        let valid = test_obj.to_baid64_string();
-        let (before_hash, valid_mnemo) = valid.split_once('#').expect("has mnemonic");
+        let valid = format_display::<128>(test_obj.display_baid64());
+        let (before_hash, valid_mnemo) = valid.as_str().split_once('#').expect("has mnemonic");
 
         // Valid embedded checksum + forged mnemonic checksum must fail.
-        let bad_mnemonic = mnemonic::to_string([0x00, 0x00, 0x00, 0x00]);
-        let forged_mnemonic = format!("{before_hash}#{bad_mnemonic}");
+        let bad_mnemonic = WordTriple::encode([0x00, 0x00, 0x00, 0x00]);
+        let mut forged_mnemonic = StackStr::<128>::new();
+        write!(&mut forged_mnemonic, "{before_hash}#{bad_mnemonic}").expect("fits");
         assert!(matches!(
-            TestBaid64::from_baid64_str(&forged_mnemonic),
-            Err(Baid64ParseError::InvalidChecksum(..))
+            TestBaid64::from_baid64_str(forged_mnemonic.as_str()),
+            Err(Baid64ParseError::InvalidChecksum { .. })
         ));
 
         // Forged embedded checksum + valid mnemonic checksum must also fail.
-        let mut raw_bad_emb = test_obj.payload.to_vec();
-        raw_bad_emb.extend([0xFF, 0xFF, 0xFF, 0xFF]);
-        let forged_embedded = format!("testHRI:{}#{valid_mnemo}", ENGINE.encode(raw_bad_emb));
+        let mut raw_bad_emb = [0u8; 36];
+        raw_bad_emb[..32].copy_from_slice(&test_obj.payload);
+        raw_bad_emb[32..].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        let mut bad_emb_buf = [0u8; 64];
+        let bad_emb_b64 = ENGINE
+            .encode_slice(&raw_bad_emb, &mut bad_emb_buf)
+            .expect("fits");
+        let mut forged_embedded = StackStr::<128>::new();
+        write!(&mut forged_embedded, "testHRI:{bad_emb_b64}#{valid_mnemo}").expect("fits");
         assert!(matches!(
-            TestBaid64::from_baid64_str(&forged_embedded),
-            Err(Baid64ParseError::InvalidChecksum(..))
+            TestBaid64::from_baid64_str(forged_embedded.as_str()),
+            Err(Baid64ParseError::InvalidChecksum { .. })
         ));
     }
 
@@ -868,16 +1126,19 @@ mod tests {
         ];
 
         let test_obj = TestBaid64 { payload };
-        let baid64_str = test_obj.to_string();
-        let decoded_obj: TestBaid64 = baid64_str.parse().expect("Failed to decode Baid64 string");
+        let baid64_str = format_display::<128>(&test_obj);
+        let decoded_obj: TestBaid64 = baid64_str
+            .as_str()
+            .parse()
+            .expect("Failed to decode Baid64 string");
         assert_eq!(test_obj, decoded_obj);
 
-        // Large (> 64 bytes) heap-fallback round-trip with chunking, prefix,
+        // Large (> 64 bytes) stack-streamed round-trip with chunking, prefix,
         // embedded checksum, and mnemonic.
         let large = LargeId(core::array::from_fn(|i| u8::try_from(i).expect("fits u8")));
-        let large_str = large.to_baid64_string();
+        let large_str = format_display::<512>(large.display_baid64());
         let decoded_large =
-            LargeId::from_baid64_str(&large_str).expect("Failed to decode 128-byte Baid64");
+            LargeId::from_baid64_str(large_str.as_str()).expect("Failed to decode 128-byte Baid64");
         assert_eq!(large, decoded_large);
     }
 
@@ -888,119 +1149,161 @@ mod tests {
         let payload: [u8; 32] = [3; 32];
         let display = Baid64Display::with(hri, payload, true, 8, 7, true, true, true);
 
-        let mut encoded_payload = payload.to_vec();
-        encoded_payload.extend(display.checksum);
-        let encoded_str = ENGINE.encode(&encoded_payload);
+        let mut encoded_payload = [0u8; 36];
+        encoded_payload[..32].copy_from_slice(&payload);
+        encoded_payload[32..].copy_from_slice(&display.checksum);
+        let mut enc_buf = [0u8; 64];
+        let encoded_str = ENGINE
+            .encode_slice(&encoded_payload, &mut enc_buf)
+            .expect("fits");
 
-        let mut expected = format!("{hri}:");
-        expected.push_str(&encoded_str[..8]);
+        let mut expected = StackStr::<128>::new();
+        write!(&mut expected, "{hri}:{}", &encoded_str[..8]).expect("fits");
         for chunk in encoded_str.as_bytes()[8..].chunks(7) {
-            expected.push('-');
-            expected.push_str(core::str::from_utf8(chunk).expect("valid ASCII"));
+            expected.write_str("-").expect("fits");
+            expected
+                .write_str(core::str::from_utf8(chunk).expect("valid ASCII"))
+                .expect("fits");
         }
-        expected.push('#');
-        expected.push_str(&display.mnemonic);
+        write!(&mut expected, "#{}", display.mnemonic).expect("fits");
 
-        assert_eq!(display.to_string(), expected);
-        let parsed = TestBaid64::from_baid64_str(&expected).expect("chunked string must parse");
+        assert_eq!(format_display::<128>(display).as_str(), expected.as_str());
+        let parsed =
+            TestBaid64::from_baid64_str(expected.as_str()).expect("chunked string must parse");
         assert_eq!(parsed.payload, payload);
 
         // Short payload (6 Base64 chars < chunk_first = 8) must format cleanly
         // without panicking.
         let short = Baid64Display::new("short", [0xDE, 0xAD, 0xBE, 0xEF]).use_chunking();
-        assert_eq!(short.to_string(), "3q2_7w");
+        assert_eq!(format_display::<32>(short).as_str(), "3q2_7w");
 
         // Exact boundary payload (8 Base64 chars == chunk_first = 8) must not
         // emit trailing '-'.
         let exact = Baid64Display::new("exact", [1, 2, 3, 4, 5, 6]).use_chunking();
-        assert_eq!(exact.to_string(), "AQIDBAUG");
+        assert_eq!(format_display::<32>(exact).as_str(), "AQIDBAUG");
 
         // Custom chunk sizes via `use_chunking_with`.
         let custom = Baid64Display::new("custom", [1, 2, 3, 4, 5, 6]).use_chunking_with(4, 2);
-        assert_eq!(custom.to_string(), "AQID-BA-UG");
+        assert_eq!(format_display::<32>(custom).as_str(), "AQID-BA-UG");
     }
 
     #[test]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     fn test_colon_hri_and_payload_validation() {
         let id = NonZeroId([1, 2, 3, 4, 5, 6, 7, 8]);
-        let s = id.to_baid64_string();
-        assert!(s.starts_with("rgb:sch:"));
-        assert_eq!(NonZeroId::from_baid64_str(&s).expect("valid NonZeroId"), id);
+        let s = format_display::<64>(id.display_baid64());
+        assert!(s.as_str().starts_with("rgb:sch:"));
+        assert_eq!(NonZeroId::from_baid64_str(s.as_str()).expect("valid NonZeroId"), id);
 
         // Colon inside mnemonic suffix must fail as InvalidMnemonic, not
         // InvalidHri.
-        let bad_mnemo_colon = format!("rgb:sch:{}#bad:mnemonic", ENGINE.encode(id.0));
+        let mut enc_buf = [0u8; 32];
+        let id_b64 = ENGINE.encode_slice(&id.0, &mut enc_buf).expect("fits");
+        let mut bad_mnemo_colon = StackStr::<64>::new();
+        write!(&mut bad_mnemo_colon, "rgb:sch:{id_b64}#bad:mnemonic").expect("fits");
         assert!(matches!(
-            NonZeroId::from_baid64_str(&bad_mnemo_colon),
+            NonZeroId::from_baid64_str(bad_mnemo_colon.as_str()),
             Err(Baid64ParseError::InvalidMnemonic(_))
         ));
 
         // Domain validation error from TryFrom<[u8; LEN]>.
-        let zero_str = format!("rgb:sch:{}", ENGINE.encode([0u8; 8]));
-        assert!(matches!(
-            NonZeroId::from_baid64_str(&zero_str),
-            Err(Baid64ParseError::InvalidPayload(_))
-        ));
+        let mut zero_b64_buf = [0u8; 32];
+        let zero_b64 = ENGINE
+            .encode_slice(&[0u8; 8], &mut zero_b64_buf)
+            .expect("fits");
+        let mut zero_str = StackStr::<64>::new();
+        write!(&mut zero_str, "rgb:sch:{zero_b64}").expect("fits");
+        assert_eq!(
+            NonZeroId::from_baid64_str(zero_str.as_str()),
+            Err(Baid64ParseError::InvalidPayload)
+        );
     }
 
     #[test]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     fn test_hardened_parser_rejections() {
         let payload = [0xAB; 32];
-        let b64 = ENGINE.encode(payload);
+        let mut b64_buf = [0u8; 64];
+        let b64 = ENGINE.encode_slice(&payload, &mut b64_buf).expect("fits");
 
         // Malformed chunking hyphens
-        for malformed in [
-            format!("-{b64}"),
-            format!("{b64}-"),
-            format!("{}--{}", &b64[..8], &b64[8..]),
-            "-".to_owned(),
+        let mut lead_hyphen = StackStr::<64>::new();
+        write!(&mut lead_hyphen, "-{b64}").expect("fits");
+        let mut trail_hyphen = StackStr::<64>::new();
+        write!(&mut trail_hyphen, "{b64}-").expect("fits");
+        let mut double_hyphen = StackStr::<64>::new();
+        write!(&mut double_hyphen, "{}--{}", &b64[..8], &b64[8..]).expect("fits");
+
+        for (malformed, expected_offset) in [
+            (lead_hyphen.as_str(), 0),
+            (trail_hyphen.as_str(), b64.len()),
+            (double_hyphen.as_str(), 9),
+            ("-", 0),
         ] {
-            assert!(
-                matches!(
-                    TestBaid64::from_baid64_str(&malformed),
-                    Err(Baid64ParseError::InvalidChunking(_))
-                ),
+            assert_eq!(
+                TestBaid64::from_baid64_str(malformed),
+                Err(Baid64ParseError::InvalidChunking {
+                    offset: expected_offset
+                }),
                 "expected InvalidChunking for {malformed}"
             );
         }
 
         // Control characters, ANSI escape injection, and non-ASCII UTF-8
-        for non_printable in [
-            format!("\x1b[31mtestHRI:{b64}"),
-            format!("testHRI:{b64}\n"),
-            format!("testHRI:{b64}\0"),
-            format!("téstHRI:{b64}"),
-        ] {
-            let err = TestBaid64::from_baid64_str(&non_printable).expect_err("must reject");
+        let mut ansi = StackStr::<64>::new();
+        write!(&mut ansi, "\x1b[31mtestHRI:{b64}").expect("fits");
+        let mut newline = StackStr::<64>::new();
+        writeln!(&mut newline, "testHRI:{b64}").expect("fits");
+        let mut nul = StackStr::<64>::new();
+        write!(&mut nul, "testHRI:{b64}\0").expect("fits");
+        let mut non_ascii = StackStr::<64>::new();
+        write!(&mut non_ascii, "téstHRI:{b64}").expect("fits");
+
+        for non_printable in [ansi.as_str(), newline.as_str(), nul.as_str(), non_ascii.as_str()] {
+            let err = TestBaid64::from_baid64_str(non_printable).expect_err("must reject");
             assert!(matches!(err, Baid64ParseError::Ascii(_)), "unexpected error: {err:?}");
-            assert!(!err.to_string().contains('\x1b'));
+            assert!(!format_display::<128>(err).as_str().contains('\x1b'));
         }
 
         // Overlong input DoS protection
-        let huge = "A".repeat(10_000);
+        let huge_bytes = [b'A'; 10_000];
+        let huge = core::str::from_utf8(&huge_bytes).expect("valid ASCII");
         assert!(matches!(
-            TestBaid64::from_baid64_str(&huge),
+            TestBaid64::from_baid64_str(huge),
             Err(Baid64ParseError::InputTooLong { len: 10_000, .. })
         ));
 
         // Mnemonic underflow (< 4 bytes), overflow (> 4 bytes), and
         // non-canonical separators/remainders.
-        let short_mnemo = mnemonic::to_string([0x01, 0x02]);
-        let long_mnemo = mnemonic::to_string([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
-        assert!(matches!(
-            TestBaid64::from_baid64_str(&format!("{b64}#")),
-            Err(Baid64ParseError::InvalidMnemonicLen(_))
-        ));
-        assert!(matches!(
-            TestBaid64::from_baid64_str(&format!("{b64}#{short_mnemo}")),
-            Err(Baid64ParseError::InvalidMnemonicLen(_))
-        ));
-        assert!(matches!(
-            TestBaid64::from_baid64_str(&format!("{b64}#{long_mnemo}")),
-            Err(Baid64ParseError::InvalidMnemonicLen(_))
-        ));
+        let mut short_mnemo_buf = [0u8; 32];
+        let short_mnemo =
+            mnemonic::encode_slice(&[0x01, 0x02], &mut short_mnemo_buf).expect("fits");
+        let mut long_mnemo_buf = [0u8; 64];
+        let long_mnemo =
+            mnemonic::encode_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06], &mut long_mnemo_buf)
+                .expect("fits");
+
+        let mut empty_mnemo = StackStr::<64>::new();
+        write!(&mut empty_mnemo, "{b64}#").expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_str(empty_mnemo.as_str()),
+            Err(Baid64ParseError::InvalidMnemonicLen { len: 0 })
+        );
+
+        let mut short_mnemo_input = StackStr::<128>::new();
+        write!(&mut short_mnemo_input, "{b64}#{short_mnemo}").expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_str(short_mnemo_input.as_str()),
+            Err(Baid64ParseError::InvalidMnemonicLen { len: 2 })
+        );
+
+        let mut long_mnemo_input = StackStr::<128>::new();
+        write!(&mut long_mnemo_input, "{b64}#{long_mnemo}").expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_str(long_mnemo_input.as_str()),
+            Err(Baid64ParseError::InvalidMnemonicLen { len: 6 })
+        );
+
         for bad_mnemo in [
             "academy:acrobat:active",
             "-academy-acrobat-active",
@@ -1009,9 +1312,11 @@ mod tests {
             "academy acrobat active",
             "zoom-zoom-yes",
         ] {
+            let mut input = StackStr::<128>::new();
+            write!(&mut input, "{b64}#{bad_mnemo}").expect("fits");
             assert!(
                 matches!(
-                    TestBaid64::from_baid64_str(&format!("{b64}#{bad_mnemo}")),
+                    TestBaid64::from_baid64_str(input.as_str()),
                     Err(Baid64ParseError::InvalidMnemonic(_))
                 ),
                 "expected InvalidMnemonic for {bad_mnemo}"
@@ -1019,26 +1324,51 @@ mod tests {
         }
 
         // Base64 padding `=` and wrong payload byte length must be rejected.
+        let mut padded = StackStr::<64>::new();
+        write!(&mut padded, "{b64}=").expect("fits");
         assert!(matches!(
-            TestBaid64::from_baid64_str(&format!("{b64}=")),
-            Err(Baid64ParseError::Base64(_))
+            TestBaid64::from_baid64_str(padded.as_str()),
+            Err(Baid64ParseError::Base64(DecodeError::InvalidPadding))
         ));
-        let wrong_len_b64 = ENGINE.encode([0x55u8; 20]);
-        assert!(matches!(
-            TestBaid64::from_baid64_str(&wrong_len_b64),
-            Err(Baid64ParseError::InvalidLen(_))
-        ));
+        let mut wrong_len_buf = [0u8; 32];
+        let wrong_len_b64 = ENGINE
+            .encode_slice(&[0x55u8; 20], &mut wrong_len_buf)
+            .expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_str(wrong_len_b64),
+            Err(Baid64ParseError::InvalidLen {
+                expected: 32,
+                actual: 20
+            })
+        );
 
         // Non-canonical trailing bits in final Base64 character must be
         // rejected. 32 bytes = 256 bits -> 43 Base64 chars (258 bits, 2
         // trailing bits must be 0). Changing the last character from 'A'
         // (0b000000) to 'B' (0b000001) sets a non-zero trailing bit.
-        let zero_b64 = ENGINE.encode([0u8; 32]);
-        let mut non_canonical = zero_b64[..zero_b64.len() - 1].to_owned();
-        non_canonical.push('B');
+        let mut zero_b64_buf = [0u8; 64];
+        let zero_b64 = ENGINE
+            .encode_slice(&[0u8; 32], &mut zero_b64_buf)
+            .expect("fits");
+        let mut non_canonical = StackStr::<64>::new();
+        write!(&mut non_canonical, "{}B", &zero_b64[..zero_b64.len() - 1]).expect("fits");
         assert!(matches!(
-            TestBaid64::from_baid64_str(&non_canonical),
-            Err(Baid64ParseError::Base64(_))
+            TestBaid64::from_baid64_str(non_canonical.as_str()),
+            Err(Baid64ParseError::Base64(DecodeError::TrailingBits { offset: 42 }))
         ));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn test_alloc_helpers() {
+        let obj = TestBaid64 { payload: [1; 32] };
+        let expected_mnemo = mnemonic::to_string(check("testHRI", &obj.payload));
+        assert_eq!(obj.to_baid64_mnemonic(), expected_mnemo);
+        assert_eq!(obj.to_baid64_string(), format_display::<128>(&obj).as_str());
+
+        let large = LargeId(core::array::from_fn(|i| u8::try_from(i).expect("fits u8")));
+        let large_str = large.to_baid64_string();
+        assert_eq!(LargeId::from_baid64_str(&large_str).expect("valid"), large);
     }
 }

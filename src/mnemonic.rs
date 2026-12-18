@@ -53,9 +53,17 @@
 //! the third position).
 //!
 //! Provides zero-allocation `const` slice primitives ([`encode_slice`],
-//! [`decode_slice`]), a stack-allocated 4-byte [`WordTriple`], a streaming
-//! zero-allocation [`MnemonicDisplay`] adapter ([`display`]), and allocating
-//! helpers ([`encode`], [`to_string`], [`decode`]).
+//! [`decode_slice`]), a stack-allocated 4-byte [`WordTriple`], and a streaming
+//! zero-allocation [`MnemonicDisplay`] adapter ([`display`]).
+#![cfg_attr(
+    feature = "alloc",
+    doc = "With the `alloc` feature enabled, allocating helpers ([`encode`], [`to_string`], \
+           [`decode`]) are also available."
+)]
+#![cfg_attr(
+    not(feature = "alloc"),
+    doc = "Enabling the `alloc` feature adds allocating helpers (`encode`, `to_string`, `decode`)."
+)]
 //!
 //! All decoders strictly enforce canonical encoding: only lowercase ASCII words
 //! separated by canonical `"-"` (intra-group) and `"--"` (inter-group) hyphens
@@ -68,17 +76,26 @@
 //! use baid64::mnemonic;
 //!
 //! let bytes = [101, 2, 240, 6, 108, 11, 20, 97];
-//! let encoded = mnemonic::encode(bytes);
+//! let mut enc_buf = [0u8; 64];
+//! let encoded = mnemonic::encode_slice(&bytes, &mut enc_buf).unwrap();
 //! assert_eq!(encoded, "digital-apollo-aroma--rival-artist-rebel");
-//! assert_eq!(mnemonic::decode(&encoded).unwrap(), bytes);
+//!
+//! let mut dec_buf = [0u8; 8];
+//! let decoded = mnemonic::decode_slice(encoded.as_bytes(), &mut dec_buf).unwrap();
+//! assert_eq!(decoded, bytes);
 //! ```
 
+#[cfg(feature = "alloc")]
+use alloc::string::String;
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::error::Error;
 use core::fmt::{self, Debug, Display, Formatter};
 use core::hash::{Hash, Hasher};
 use core::ops::Deref;
-
-use amplify::{Display, Error, From};
 
 /// Radix used to encode 32-bit groups into three base words (`1626^3 > 2^32`).
 pub const BASE: u32 = 1626;
@@ -469,15 +486,21 @@ static SORTED_WORD_INDICES: [u16; WORDLIST_LEN] = {
 
 /// Error returned when an output slice is too small to hold mnemonic-encoded
 /// text.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
-#[display("output slice is too small for mnemonic encoding")]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct EncodeSliceError;
 
+impl Display for EncodeSliceError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("output slice is too small for mnemonic encoding")
+    }
+}
+
+impl Error for EncodeSliceError {}
+
 /// Errors occurring during mnemonic decoding.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
-#[display(doc_comments)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum DecodeError {
-    /// invalid byte {byte:#04x} in mnemonic string at offset {offset}.
+    /// invalid byte `{byte:#04x}` in mnemonic string at offset `{offset}`.
     InvalidByte {
         /// Zero-based byte offset in the encoded input.
         offset: usize,
@@ -485,26 +508,26 @@ pub enum DecodeError {
         byte: u8,
     },
 
-    /// malformed hyphen separator in mnemonic string at offset {offset}.
+    /// malformed hyphen separator in mnemonic string at offset `{offset}`.
     InvalidSeparator {
         /// Zero-based byte offset of the unexpected or missing hyphen.
         offset: usize,
     },
 
-    /// unrecognized mnemonic word at offset {offset}.
+    /// unrecognized mnemonic word at offset `{offset}`.
     UnrecognizedWord {
         /// Zero-based byte offset where the unrecognized word starts.
         offset: usize,
     },
 
-    /// 24-bit remainder word at offset {offset} outside the third position of a
-    /// word triple.
+    /// 24-bit remainder word at offset `{offset}` outside the third position of
+    /// a word triple.
     UnexpectedRemainderWord {
         /// Zero-based byte offset of the misplaced 3-letter remainder word.
         offset: usize,
     },
 
-    /// trailing mnemonic word at offset {offset} after a 24-bit remainder
+    /// trailing mnemonic word at offset `{offset}` after a 24-bit remainder
     /// group.
     DataPastRemainder {
         /// Zero-based byte offset of the extra word following a 24-bit
@@ -513,14 +536,14 @@ pub enum DecodeError {
     },
 
     /// non-canonical 32-bit word triple overflowing `u32::MAX` at offset
-    /// {offset}.
+    /// `{offset}`.
     InvalidGroupValue {
         /// Zero-based byte offset of the third word in the overflowing triple.
         offset: usize,
     },
 
-    /// non-canonical trailing remainder value overflowing {bits}-bit range at
-    /// offset {offset}.
+    /// non-canonical trailing remainder value overflowing `{bits}`-bit range at
+    /// offset `{offset}`.
     InvalidRemainderValue {
         /// Bit width of the trailing group (`8`, `16`, or `24`).
         bits: u8,
@@ -529,18 +552,83 @@ pub enum DecodeError {
     },
 }
 
+impl Display for DecodeError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidByte { offset, byte } => {
+                write!(f, "invalid byte {byte:#04x} in mnemonic string at offset {offset}")
+            }
+            Self::InvalidSeparator { offset } => {
+                write!(f, "malformed hyphen separator in mnemonic string at offset {offset}")
+            }
+            Self::UnrecognizedWord { offset } => {
+                write!(f, "unrecognized mnemonic word at offset {offset}")
+            }
+            Self::UnexpectedRemainderWord { offset } => {
+                write!(
+                    f,
+                    "24-bit remainder word at offset {offset} outside the third position of a \
+                     word triple"
+                )
+            }
+            Self::DataPastRemainder { offset } => {
+                write!(
+                    f,
+                    "trailing mnemonic word at offset {offset} after a 24-bit remainder group"
+                )
+            }
+            Self::InvalidGroupValue { offset } => {
+                write!(
+                    f,
+                    "non-canonical 32-bit word triple overflowing `u32::MAX` at offset {offset}"
+                )
+            }
+            Self::InvalidRemainderValue { bits, offset } => {
+                write!(
+                    f,
+                    "non-canonical trailing remainder value overflowing {bits}-bit range at \
+                     offset {offset}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for DecodeError {}
+
 /// Errors occurring when decoding a mnemonic string into a caller-provided
 /// slice.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error, From)]
-#[display(doc_comments)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum DecodeSliceError {
     /// invalid mnemonic input.
-    #[from]
-    #[display(inner)]
     Decode(DecodeError),
 
     /// output slice is too small for decoded mnemonic data.
     OutputSliceTooSmall,
+}
+
+impl Display for DecodeSliceError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Decode(err) => Display::fmt(err, f),
+            Self::OutputSliceTooSmall => {
+                f.write_str("output slice is too small for decoded mnemonic data")
+            }
+        }
+    }
+}
+
+impl Error for DecodeSliceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Decode(err) => Some(err),
+            Self::OutputSliceTooSmall => None,
+        }
+    }
+}
+
+impl From<DecodeError> for DecodeSliceError {
+    fn from(err: DecodeError) -> Self { Self::Decode(err) }
 }
 
 #[inline]
@@ -738,6 +826,8 @@ pub const fn encode_slice<'o>(
 }
 
 /// Encodes `input` into a newly allocated mnemonic [`String`].
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 #[must_use]
 pub fn encode(input: impl AsRef<[u8]>) -> String {
     let bytes = input.as_ref();
@@ -748,6 +838,8 @@ pub fn encode(input: impl AsRef<[u8]>) -> String {
 }
 
 /// Encodes `input` into a newly allocated mnemonic [`String`].
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 #[must_use]
 pub fn to_string(input: impl AsRef<[u8]>) -> String { encode(input) }
 
@@ -970,6 +1062,8 @@ pub const fn decode_slice<'o>(
 /// Returns [`DecodeError`] if `input` contains invalid characters, malformed
 /// separators, unrecognized words, misplaced remainder words, or non-canonical
 /// integer values.
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 pub fn decode(input: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
     let bytes = input.as_ref();
     let mut buf = vec![0u8; max_decoded_len(bytes.len())];
@@ -1097,45 +1191,105 @@ pub const fn display(data: &[u8]) -> MnemonicDisplay<'_> { MnemonicDisplay { dat
 
 #[cfg(test)]
 mod tests {
+    use core::fmt::Write;
+
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::*;
 
     use super::*;
 
+    struct StackStr<const N: usize> {
+        buf: [u8; N],
+        len: usize,
+    }
+
+    impl<const N: usize> StackStr<N> {
+        const fn new() -> Self {
+            Self {
+                buf: [0; N],
+                len: 0,
+            }
+        }
+
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.buf[..self.len]).expect("valid UTF-8")
+        }
+    }
+
+    impl<const N: usize> Write for StackStr<N> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let bytes = s.as_bytes();
+            let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
+            self.buf
+                .get_mut(self.len..end)
+                .ok_or(fmt::Error)?
+                .copy_from_slice(bytes);
+            self.len = end;
+            Ok(())
+        }
+    }
+
+    fn format_display<const N: usize>(value: impl Display) -> StackStr<N> {
+        let mut out = StackStr::new();
+        write!(&mut out, "{value}").expect("stack buffer fits formatted output");
+        out
+    }
+
+    fn format_debug<const N: usize>(value: impl Debug) -> StackStr<N> {
+        let mut out = StackStr::new();
+        write!(&mut out, "{value:?}").expect("stack buffer fits debug output");
+        out
+    }
+
+    fn decode_stack<const N: usize>(input: &[u8]) -> Result<usize, DecodeError> {
+        let mut out = [0u8; N];
+        match decode_slice(input, &mut out) {
+            Ok(slice) => Ok(slice.len()),
+            Err(DecodeSliceError::Decode(err)) => Err(err),
+            Err(DecodeSliceError::OutputSliceTooSmall) => panic!("stack decode buffer too small"),
+        }
+    }
+
     #[test]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     fn classic_vectors_and_streaming_display() {
+        let mut enc_buf = [0u8; 64];
+        let mut dec_buf = [0u8; 16];
+
         let bytes = [101, 2, 240, 6, 108, 11, 20, 97];
         let expected = "digital-apollo-aroma--rival-artist-rebel";
-        assert_eq!(encode(bytes), expected);
-        assert_eq!(to_string(bytes), expected);
-        assert_eq!(display(&bytes).to_string(), expected);
-        assert_eq!(decode(expected).expect("valid 8-byte vector"), bytes);
+        assert_eq!(encode_slice(&bytes, &mut enc_buf), Ok(expected));
+        assert_eq!(format_display::<64>(display(&bytes)).as_str(), expected);
+        assert_eq!(decode_slice(expected.as_bytes(), &mut dec_buf), Ok(bytes.as_slice()));
 
         let bytes_24 = [0x01, 0xE2, 0x40];
         let expected_24 = "consul-quiet-fax";
-        assert_eq!(encode(bytes_24), expected_24);
-        assert_eq!(display(&bytes_24).to_string(), expected_24);
-        assert_eq!(decode(expected_24).expect("valid 24-bit vector"), bytes_24);
+        assert_eq!(encode_slice(&bytes_24, &mut enc_buf), Ok(expected_24));
+        assert_eq!(format_display::<64>(display(&bytes_24)).as_str(), expected_24);
+        assert_eq!(decode_slice(expected_24.as_bytes(), &mut dec_buf), Ok(bytes_24.as_slice()));
 
-        assert_eq!(encode(b""), "");
-        assert_eq!(display(b"").to_string(), "");
-        assert_eq!(decode("").expect("empty mnemonic"), b"");
+        assert_eq!(encode_slice(b"", &mut enc_buf), Ok(""));
+        assert_eq!(format_display::<16>(display(b"")).as_str(), "");
+        assert_eq!(decode_slice(b"", &mut dec_buf), Ok([].as_slice()));
         assert_eq!(word_count(0), 0);
         assert_eq!(max_encoded_len(0), Some(0));
         assert_eq!(max_decoded_len(0), 0);
 
+        let mut raw_buf = [0u8; 140];
+        let mut large_enc = [0u8; 1024];
+        let mut large_dec = [0u8; 140];
         for len in 0..=140 {
-            let input: Vec<u8> = (0..len)
-                .map(|i| u8::try_from((i * 53 + 19) & 0xFF).expect("masked to u8"))
-                .collect();
-            let enc = encode(&input);
-            assert_eq!(display(&input).to_string(), enc);
-            assert_eq!(encoded_len(&input), Some(enc.len()));
+            for (i, slot) in raw_buf[..len].iter_mut().enumerate() {
+                *slot = u8::try_from((i * 53 + 19) & 0xFF).expect("masked to u8");
+            }
+            let input = &raw_buf[..len];
+            let enc = encode_slice(input, &mut large_enc).expect("stack buffer fits");
+            assert_eq!(format_display::<1024>(display(input)).as_str(), enc);
+            assert_eq!(encoded_len(input), Some(enc.len()));
             assert!(enc.len() <= max_encoded_len(len).expect("no overflow"));
             assert_eq!(decoded_len(enc.as_bytes()), Ok(len));
             assert!(len <= max_decoded_len(enc.len()));
-            assert_eq!(decode(&enc).expect("round-trip"), input);
+            assert_eq!(decode_slice(enc.as_bytes(), &mut large_dec), Ok(input));
         }
     }
 
@@ -1153,8 +1307,15 @@ mod tests {
         assert_eq!(DEC, [0xBD, 0x8E, 0x9F, 0xE9]);
         assert!(!TRIPLE.is_empty());
         assert_eq!(TRIPLE.len(), TRIPLE.as_str().len());
-        assert_eq!(TRIPLE.to_string(), encode([0xBD, 0x8E, 0x9F, 0xE9]));
-        assert_eq!(format!("{TRIPLE:?}"), format!("{:?}", TRIPLE.as_str()));
+        let mut enc_buf = [0u8; TRIPLE_MAX_LEN];
+        assert_eq!(
+            format_display::<TRIPLE_MAX_LEN>(TRIPLE).as_str(),
+            encode_slice(&[0xBD, 0x8E, 0x9F, 0xE9], &mut enc_buf).expect("fits")
+        );
+        assert_eq!(
+            format_debug::<32>(TRIPLE).as_str(),
+            format_debug::<32>(TRIPLE.as_str()).as_str()
+        );
         assert_eq!(TRIPLE, WordTriple::from_u32_le(u32::from_le_bytes([0xBD, 0x8E, 0x9F, 0xE9])));
         assert!(WordTriple::encode([0, 0, 0, 0]) < WordTriple::encode([1, 0, 0, 0]));
 
@@ -1173,18 +1334,21 @@ mod tests {
     #[test]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     fn boundary_bijection_checks() {
+        let mut enc_buf = [0u8; 32];
+        let mut dec_buf = [0u8; 4];
+
         // Exhaustive 8-bit round-trip
         for b in 0u8..=u8::MAX {
-            let enc = encode([b]);
+            let enc = encode_slice(&[b], &mut enc_buf).expect("fits");
             assert_eq!(enc, WORDS[b as usize]);
-            assert_eq!(decode(&enc).expect("valid 8-bit"), [b]);
+            assert_eq!(decode_slice(enc.as_bytes(), &mut dec_buf), Ok([b].as_slice()));
         }
 
         // Key 16-bit boundaries
         for v in [0u16, 1, 255, 256, 1625, 1626, 3251, 3252, u16::MAX - 1, u16::MAX] {
             let raw = v.to_le_bytes();
-            let enc = encode(raw);
-            assert_eq!(decode(&enc).expect("valid 16-bit"), raw);
+            let enc = encode_slice(&raw, &mut enc_buf).expect("fits");
+            assert_eq!(decode_slice(enc.as_bytes(), &mut dec_buf), Ok(raw.as_slice()));
         }
 
         // Key 24-bit boundaries (including max 0xFFFFFF = 6 * 1626^2 + 913_959)
@@ -1202,16 +1366,16 @@ mod tests {
         ] {
             let [b0, b1, b2, _] = v.to_le_bytes();
             let raw = [b0, b1, b2];
-            let enc = encode(raw);
-            assert_eq!(decode(&enc).expect("valid 24-bit"), raw);
+            let enc = encode_slice(&raw, &mut enc_buf).expect("fits");
+            assert_eq!(decode_slice(enc.as_bytes(), &mut dec_buf), Ok(raw.as_slice()));
         }
 
         // Key 32-bit boundaries (including u32::MAX = 1624 * 1626^2 +
         // 1_312_671)
         for v in [0u32, 1, BASE_SQ - 1, BASE_SQ, 1624 * BASE_SQ, u32::MAX - 1, u32::MAX] {
             let raw = v.to_le_bytes();
-            let enc = encode(raw);
-            assert_eq!(decode(&enc).expect("valid 32-bit"), raw);
+            let enc = encode_slice(&raw, &mut enc_buf).expect("fits");
+            assert_eq!(decode_slice(enc.as_bytes(), &mut dec_buf), Ok(raw.as_slice()));
         }
 
         // Tightness of `max_decoded_len` using shortest 4-letter base word
@@ -1231,14 +1395,15 @@ mod tests {
     fn strict_canonical_rejections_and_slice_bounds() {
         // 8-bit remainder overflow: index 256 > 0xFF
         assert_eq!(
-            decode(WORDS[256]),
+            decode_stack::<16>(WORDS[256].as_bytes()),
             Err(DecodeError::InvalidRemainderValue { bits: 8, offset: 0 })
         );
 
         // 16-bit remainder overflow: 65_536 = 496 + 40 * 1626 > 0xFFFF
-        let overflow_16 = format!("{}-{}", WORDS[496], WORDS[40]);
+        let mut overflow_16 = StackStr::<32>::new();
+        write!(&mut overflow_16, "{}-{}", WORDS[496], WORDS[40]).expect("fits");
         assert_eq!(
-            decode(&overflow_16),
+            decode_stack::<16>(overflow_16.as_str().as_bytes()),
             Err(DecodeError::InvalidRemainderValue {
                 bits: 16,
                 offset: WORDS[496].len() + 1,
@@ -1248,16 +1413,17 @@ mod tests {
         // 24-bit remainder overflow (upstream bug regression):
         // 0xFFFFFF + 1 = 16_777_216 = 6 * 1626^2 + 913_960; 913_960 = 148 + 562
         // * 1626
-        let overflow_24_edge = format!("{}-{}-yes", WORDS[148], WORDS[562]);
+        let mut overflow_24_edge = StackStr::<32>::new();
+        write!(&mut overflow_24_edge, "{}-{}-yes", WORDS[148], WORDS[562]).expect("fits");
         assert_eq!(
-            decode(&overflow_24_edge),
+            decode_stack::<16>(overflow_24_edge.as_str().as_bytes()),
             Err(DecodeError::InvalidRemainderValue {
                 bits: 24,
                 offset: WORDS[148].len() + 1 + WORDS[562].len() + 1,
             })
         );
         assert_eq!(
-            decode("zoom-zoom-yes"),
+            decode_stack::<16>(b"zoom-zoom-yes"),
             Err(DecodeError::InvalidRemainderValue {
                 bits: 24,
                 offset: 10,
@@ -1267,12 +1433,13 @@ mod tests {
         // 32-bit group overflow: index 1625 ("amen") in 3rd slot, and index
         // 1624 ("verbal") with low = 1_312_672 = 492 + 807 * 1626
         assert_eq!(
-            decode("academy-academy-amen"),
+            decode_stack::<16>(b"academy-academy-amen"),
             Err(DecodeError::InvalidGroupValue { offset: 16 })
         );
-        let overflow_32_edge = format!("{}-{}-verbal", WORDS[492], WORDS[807]);
+        let mut overflow_32_edge = StackStr::<32>::new();
+        write!(&mut overflow_32_edge, "{}-{}-verbal", WORDS[492], WORDS[807]).expect("fits");
         assert_eq!(
-            decode(&overflow_32_edge),
+            decode_stack::<16>(overflow_32_edge.as_str().as_bytes()),
             Err(DecodeError::InvalidGroupValue {
                 offset: WORDS[492].len() + 1 + WORDS[807].len() + 1,
             })
@@ -1280,67 +1447,88 @@ mod tests {
 
         // Misplaced 24-bit remainder word and trailing data past 24-bit
         // remainder
-        assert_eq!(decode("ego"), Err(DecodeError::UnexpectedRemainderWord { offset: 0 }));
-        assert_eq!(decode("academy-ego"), Err(DecodeError::UnexpectedRemainderWord { offset: 8 }));
         assert_eq!(
-            decode("consul-quiet-fax--academy"),
+            decode_stack::<16>(b"ego"),
+            Err(DecodeError::UnexpectedRemainderWord { offset: 0 })
+        );
+        assert_eq!(
+            decode_stack::<16>(b"academy-ego"),
+            Err(DecodeError::UnexpectedRemainderWord { offset: 8 })
+        );
+        assert_eq!(
+            decode_stack::<16>(b"consul-quiet-fax--academy"),
             Err(DecodeError::DataPastRemainder { offset: 18 })
         );
 
         // Unrecognized words
-        assert_eq!(decode("aa"), Err(DecodeError::UnrecognizedWord { offset: 0 }));
-        assert_eq!(decode("notaword"), Err(DecodeError::UnrecognizedWord { offset: 0 }));
-        assert_eq!(decode("academy-notaword"), Err(DecodeError::UnrecognizedWord { offset: 8 }));
+        assert_eq!(decode_stack::<16>(b"aa"), Err(DecodeError::UnrecognizedWord { offset: 0 }));
+        assert_eq!(
+            decode_stack::<16>(b"notaword"),
+            Err(DecodeError::UnrecognizedWord { offset: 0 })
+        );
+        assert_eq!(
+            decode_stack::<16>(b"academy-notaword"),
+            Err(DecodeError::UnrecognizedWord { offset: 8 })
+        );
 
         // Malformed hyphen separators
-        assert_eq!(decode("-"), Err(DecodeError::InvalidSeparator { offset: 0 }));
-        assert_eq!(decode("-academy"), Err(DecodeError::InvalidSeparator { offset: 0 }));
-        assert_eq!(decode("academy-"), Err(DecodeError::InvalidSeparator { offset: 7 }));
-        assert_eq!(decode("academy--acrobat"), Err(DecodeError::InvalidSeparator { offset: 8 }));
+        assert_eq!(decode_stack::<16>(b"-"), Err(DecodeError::InvalidSeparator { offset: 0 }));
         assert_eq!(
-            decode("digital-apollo-aroma-rival-artist-rebel"),
+            decode_stack::<16>(b"-academy"),
+            Err(DecodeError::InvalidSeparator { offset: 0 })
+        );
+        assert_eq!(
+            decode_stack::<16>(b"academy-"),
+            Err(DecodeError::InvalidSeparator { offset: 7 })
+        );
+        assert_eq!(
+            decode_stack::<16>(b"academy--acrobat"),
+            Err(DecodeError::InvalidSeparator { offset: 8 })
+        );
+        assert_eq!(
+            decode_stack::<16>(b"digital-apollo-aroma-rival-artist-rebel"),
             Err(DecodeError::InvalidSeparator { offset: 20 })
         );
         assert_eq!(
-            decode("digital-apollo-aroma---rival-artist-rebel"),
+            decode_stack::<16>(b"digital-apollo-aroma---rival-artist-rebel"),
             Err(DecodeError::InvalidSeparator { offset: 22 })
         );
         assert_eq!(
-            decode("digital-apollo-aroma--"),
+            decode_stack::<16>(b"digital-apollo-aroma--"),
             Err(DecodeError::InvalidSeparator { offset: 20 })
         );
 
         // Invalid bytes (uppercase, punctuation, whitespace, NUL, non-ASCII)
         assert_eq!(
-            decode("Academy"),
+            decode_stack::<16>(b"Academy"),
             Err(DecodeError::InvalidByte {
                 offset: 0,
                 byte: b'A',
             })
         );
         assert_eq!(
-            decode("academy:acrobat"),
+            decode_stack::<16>(b"academy:acrobat"),
             Err(DecodeError::InvalidByte {
                 offset: 7,
                 byte: b':',
             })
         );
         assert_eq!(
-            decode("academy acrobat"),
+            decode_stack::<16>(b"academy acrobat"),
             Err(DecodeError::InvalidByte {
                 offset: 7,
                 byte: b' ',
             })
         );
         assert_eq!(
-            decode("academy-:"),
+            decode_stack::<16>(b"academy-:"),
             Err(DecodeError::InvalidByte {
                 offset: 8,
                 byte: b':',
             })
         );
         assert_eq!(
-            decode(b"acad\xFFmy"),
+            decode_stack::<16>(b"acad\xFFmy"),
             Err(DecodeError::InvalidByte {
                 offset: 4,
                 byte: 0xFF,
@@ -1366,5 +1554,26 @@ mod tests {
             }))
         );
         assert_eq!(tiny_dec, [0xAAu8; 3], "output slice untouched on decode error");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn alloc_helpers() {
+        let bytes = [101, 2, 240, 6, 108, 11, 20, 97];
+        let expected = "digital-apollo-aroma--rival-artist-rebel";
+        assert_eq!(encode(bytes), expected);
+        assert_eq!(to_string(bytes), expected);
+        assert_eq!(decode(expected).expect("valid 8-byte vector"), bytes);
+        assert_eq!(encode(b""), "");
+        assert_eq!(decode("").expect("empty mnemonic"), b"");
+
+        for len in 0..=140 {
+            let input: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i * 53 + 19) & 0xFF).expect("masked to u8"))
+                .collect();
+            let enc = encode(&input);
+            assert_eq!(decode(&enc).expect("round-trip"), input);
+        }
     }
 }

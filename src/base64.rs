@@ -23,9 +23,19 @@
 //! decoding.
 //!
 //! Provides compile-time validated [`Alphabet`]s, configurable [`Padding`]
-//! modes, zero-allocation slice primitives ([`Engine::encode_slice`],
-//! [`Engine::decode_slice`], [`Engine::display`]), and allocating helpers
-//! ([`encode`], [`decode`], [`encode_url`], [`decode_url`]).
+//! modes, and zero-allocation slice primitives ([`Engine::encode_slice`],
+//! [`Engine::decode_slice`], [`Engine::display`]).
+#![cfg_attr(
+    feature = "alloc",
+    doc = "With the `alloc` feature enabled, allocating helpers ([`encode`], [`decode`], \
+           [`encode_url`], [`decode_url`], [`Engine::encode`], [`Engine::decode`]) are also \
+           available."
+)]
+#![cfg_attr(
+    not(feature = "alloc"),
+    doc = "Enabling the `alloc` feature adds allocating helpers (`encode`, `decode`, \
+           `encode_url`, `decode_url`, `Engine::encode`, `Engine::decode`)."
+)]
 //!
 //! All decoders strictly enforce canonical RFC 4648 §3.5 encoding by rejecting
 //! non-zero trailing bits in 2- and 3-character final quanta.
@@ -35,14 +45,36 @@
 //! ```
 //! use baid64::base64::{self, Engine};
 //!
-//! assert_eq!(base64::encode(b"light work."), "bGlnaHQgd29yay4=");
-//! assert_eq!(base64::decode("bGlnaHQgd29yay4=").unwrap(), b"light work.");
-//! assert_eq!(Engine::URL_SAFE_NO_PAD.encode([0xFB, 0xFF, 0xFE]), "-__-");
+//! let mut enc = [0u8; 16];
+//! let s = Engine::STANDARD
+//!     .encode_slice(b"light work.", &mut enc)
+//!     .unwrap();
+//! assert_eq!(s, "bGlnaHQgd29yay4=");
+//!
+//! let mut dec = [0u8; 16];
+//! let raw = Engine::STANDARD
+//!     .decode_slice(s.as_bytes(), &mut dec)
+//!     .unwrap();
+//! assert_eq!(raw, b"light work.");
+//!
+//! let mut url = [0u8; 4];
+//! assert_eq!(
+//!     Engine::URL_SAFE_NO_PAD
+//!         .encode_slice(&[0xFB, 0xFF, 0xFE], &mut url)
+//!         .unwrap(),
+//!     "-__-"
+//! );
+//! assert_eq!(base64::display(b"light work.").to_string(), "bGlnaHQgd29yay4=");
 //! ```
 
+#[cfg(feature = "alloc")]
+use alloc::string::String;
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+use core::error::Error;
 use core::fmt::{self, Display, Formatter};
-
-use amplify::{Display, Error, From};
 
 /// Standard RFC 4648 §4 64-character Base64 alphabet (`A-Za-z0-9+/`).
 pub const STANDARD_ALPHABET: &str =
@@ -59,21 +91,37 @@ pub const PAD_BYTE: u8 = b'=';
 const INVALID: u8 = 0xFF;
 
 /// Errors occurring when constructing a custom Base64 [`Alphabet`].
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
-#[display(doc_comments)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum AlphabetError {
-    /// alphabet must be 64 bytes long, but got {0}.
+    /// alphabet must be 64 bytes long, but got `{0}`.
     InvalidLength(usize),
 
-    /// byte {0:#04x} is not a printable non-whitespace ASCII character.
+    /// byte `{0:#04x}` is not a printable non-whitespace ASCII character.
     NonGraphicAscii(u8),
 
     /// padding character `=` cannot be part of a Base64 alphabet.
     ReservedPaddingByte,
 
-    /// duplicate byte {0:#04x} in Base64 alphabet.
+    /// duplicate byte `{0:#04x}` in Base64 alphabet.
     DuplicateByte(u8),
 }
+
+impl Display for AlphabetError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLength(len) => write!(f, "alphabet must be 64 bytes long, but got {len}"),
+            Self::NonGraphicAscii(b) => {
+                write!(f, "byte {b:#04x} is not a printable non-whitespace ASCII character")
+            }
+            Self::ReservedPaddingByte => {
+                f.write_str("padding character `=` cannot be part of a Base64 alphabet")
+            }
+            Self::DuplicateByte(b) => write!(f, "duplicate byte {b:#04x} in Base64 alphabet"),
+        }
+    }
+}
+
+impl Error for AlphabetError {}
 
 /// Validated 64-character ASCII lookup tables for Base64 encoding and decoding.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -175,15 +223,21 @@ pub enum Padding {
 
 /// Error returned when an output slice is too small to hold Base64-encoded
 /// bytes.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
-#[display("output slice is too small for Base64 encoding")]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct EncodeSliceError;
 
+impl Display for EncodeSliceError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("output slice is too small for Base64 encoding")
+    }
+}
+
+impl Error for EncodeSliceError {}
+
 /// Errors occurring during Base64 decoding.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
-#[display(doc_comments)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum DecodeError {
-    /// invalid Base64 byte {byte:#04x} at offset {offset}.
+    /// invalid Base64 byte `{byte:#04x}` at offset `{offset}`.
     InvalidByte {
         /// Zero-based byte offset in the encoded input.
         offset: usize,
@@ -191,31 +245,72 @@ pub enum DecodeError {
         byte: u8,
     },
 
-    /// invalid Base64 input length {0}.
+    /// invalid Base64 input length `{0}`.
     InvalidLength(usize),
 
     /// invalid Base64 padding.
     InvalidPadding,
 
     /// non-canonical trailing bits in final Base64 character at offset
-    /// {offset}.
+    /// `{offset}`.
     TrailingBits {
         /// Zero-based byte offset of the non-canonical final character.
         offset: usize,
     },
 }
 
+impl Display for DecodeError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidByte { offset, byte } => {
+                write!(f, "invalid Base64 byte {byte:#04x} at offset {offset}")
+            }
+            Self::InvalidLength(len) => write!(f, "invalid Base64 input length {len}"),
+            Self::InvalidPadding => f.write_str("invalid Base64 padding"),
+            Self::TrailingBits { offset } => {
+                write!(
+                    f,
+                    "non-canonical trailing bits in final Base64 character at offset {offset}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for DecodeError {}
+
 /// Errors occurring when decoding Base64 into a caller-provided slice.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error, From)]
-#[display(doc_comments)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum DecodeSliceError {
     /// invalid Base64 input.
-    #[from]
-    #[display(inner)]
     Decode(DecodeError),
 
     /// output slice is too small for decoded Base64 data.
     OutputSliceTooSmall,
+}
+
+impl Display for DecodeSliceError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Decode(err) => Display::fmt(err, f),
+            Self::OutputSliceTooSmall => {
+                f.write_str("output slice is too small for decoded Base64 data")
+            }
+        }
+    }
+}
+
+impl Error for DecodeSliceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Decode(err) => Some(err),
+            Self::OutputSliceTooSmall => None,
+        }
+    }
+}
+
+impl From<DecodeError> for DecodeSliceError {
+    fn from(err: DecodeError) -> Self { Self::Decode(err) }
 }
 
 /// Configurable, zero-state RFC 4648 Base64 codec engine.
@@ -351,6 +446,8 @@ impl Engine {
     }
 
     /// Encodes `input` into a newly allocated [`String`].
+    #[cfg(feature = "alloc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
     #[must_use]
     pub fn encode(&self, input: impl AsRef<[u8]>) -> String {
         let bytes = input.as_ref();
@@ -474,6 +571,8 @@ impl Engine {
     ///
     /// Returns [`DecodeError`] if `input` contains invalid characters, invalid
     /// length or padding, or non-canonical trailing bits.
+    #[cfg(feature = "alloc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
     pub fn decode(&self, input: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
         let bytes = input.as_ref();
         let mut buf = vec![0u8; Self::max_decoded_len(bytes.len())];
@@ -514,6 +613,8 @@ impl Display for Base64Display<'_> {
 }
 
 /// Encodes `input` using the standard RFC 4648 §4 padded Base64 engine.
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 #[must_use]
 pub fn encode(input: impl AsRef<[u8]>) -> String { Engine::STANDARD.encode(input) }
 
@@ -522,11 +623,15 @@ pub fn encode(input: impl AsRef<[u8]>) -> String { Engine::STANDARD.encode(input
 /// # Errors
 ///
 /// Returns [`DecodeError`] if `input` is not valid padded RFC 4648 Base64.
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 pub fn decode(input: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
     Engine::STANDARD.decode(input)
 }
 
 /// Encodes `input` using the URL-safe unpadded RFC 4648 §5 Base64 engine.
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 #[must_use]
 pub fn encode_url(input: impl AsRef<[u8]>) -> String { Engine::URL_SAFE_NO_PAD.encode(input) }
 
@@ -535,6 +640,8 @@ pub fn encode_url(input: impl AsRef<[u8]>) -> String { Engine::URL_SAFE_NO_PAD.e
 /// # Errors
 ///
 /// Returns [`DecodeError`] if `input` is not valid unpadded URL-safe Base64.
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 pub fn decode_url(input: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
     Engine::URL_SAFE_NO_PAD.decode(input)
 }
@@ -545,10 +652,49 @@ pub const fn display(data: &[u8]) -> Base64Display<'_> { Engine::STANDARD.displa
 
 #[cfg(test)]
 mod tests {
+    use core::fmt::Write;
+
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::*;
 
     use super::*;
+
+    struct StackStr<const N: usize> {
+        buf: [u8; N],
+        len: usize,
+    }
+
+    impl<const N: usize> StackStr<N> {
+        const fn new() -> Self {
+            Self {
+                buf: [0; N],
+                len: 0,
+            }
+        }
+
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.buf[..self.len]).expect("valid UTF-8")
+        }
+    }
+
+    impl<const N: usize> Write for StackStr<N> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let bytes = s.as_bytes();
+            let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
+            self.buf
+                .get_mut(self.len..end)
+                .ok_or(fmt::Error)?
+                .copy_from_slice(bytes);
+            self.len = end;
+            Ok(())
+        }
+    }
+
+    fn format_display<const N: usize>(value: impl Display) -> StackStr<N> {
+        let mut out = StackStr::new();
+        write!(&mut out, "{value}").expect("stack buffer fits formatted output");
+        out
+    }
 
     #[test]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
@@ -564,22 +710,25 @@ mod tests {
         ];
 
         let opt = Engine::new(Alphabet::STANDARD, Padding::Optional);
+        let mut enc_buf = [0u8; 16];
+        let mut dec_buf = [0u8; 16];
 
         for &(raw, padded, unpadded) in vectors {
-            assert_eq!(encode(raw), padded);
-            assert_eq!(display(raw).to_string(), padded);
-            assert_eq!(Engine::STANDARD_NO_PAD.encode(raw), unpadded);
-            assert_eq!(Engine::STANDARD_NO_PAD.display(raw).to_string(), unpadded);
-
-            assert_eq!(decode(padded).expect("valid padded"), raw);
+            assert_eq!(Engine::STANDARD.encode_slice(raw, &mut enc_buf), Ok(padded));
+            assert_eq!(format_display::<16>(display(raw)).as_str(), padded);
+            assert_eq!(Engine::STANDARD_NO_PAD.encode_slice(raw, &mut enc_buf), Ok(unpadded));
             assert_eq!(
-                Engine::STANDARD_NO_PAD
-                    .decode(unpadded)
-                    .expect("valid unpadded"),
-                raw
+                format_display::<16>(Engine::STANDARD_NO_PAD.display(raw)).as_str(),
+                unpadded
             );
-            assert_eq!(opt.decode(padded).expect("optional padded"), raw);
-            assert_eq!(opt.decode(unpadded).expect("optional unpadded"), raw);
+
+            assert_eq!(Engine::STANDARD.decode_slice(padded.as_bytes(), &mut dec_buf), Ok(raw));
+            assert_eq!(
+                Engine::STANDARD_NO_PAD.decode_slice(unpadded.as_bytes(), &mut dec_buf),
+                Ok(raw)
+            );
+            assert_eq!(opt.decode_slice(padded.as_bytes(), &mut dec_buf), Ok(raw));
+            assert_eq!(opt.decode_slice(unpadded.as_bytes(), &mut dec_buf), Ok(raw));
         }
     }
 
@@ -587,31 +736,51 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     fn url_safe_and_streaming_display() {
         let data = [0xFB, 0xFF, 0xBF, 0xFE];
-        assert_eq!(encode(data), "+/+//g==");
-        assert_eq!(encode_url(data), "-_-__g");
-        assert_eq!(decode("+/+//g==").expect("valid standard"), data);
-        assert_eq!(decode_url("-_-__g").expect("valid url-safe"), data);
-        assert_eq!(Engine::URL_SAFE.encode(data), "-_-__g==");
+        let mut enc_buf = [0u8; 16];
+        let mut dec_buf = [0u8; 16];
+
+        assert_eq!(Engine::STANDARD.encode_slice(&data, &mut enc_buf), Ok("+/+//g=="));
+        assert_eq!(Engine::URL_SAFE_NO_PAD.encode_slice(&data, &mut enc_buf), Ok("-_-__g"));
+        assert_eq!(Engine::STANDARD.decode_slice(b"+/+//g==", &mut dec_buf), Ok(data.as_slice()));
         assert_eq!(
-            Engine::URL_SAFE
-                .decode("-_-__g==")
-                .expect("valid url-safe padded"),
-            data
+            Engine::URL_SAFE_NO_PAD.decode_slice(b"-_-__g", &mut dec_buf),
+            Ok(data.as_slice())
         );
+        assert_eq!(Engine::URL_SAFE.encode_slice(&data, &mut enc_buf), Ok("-_-__g=="));
+        assert_eq!(Engine::URL_SAFE.decode_slice(b"-_-__g==", &mut dec_buf), Ok(data.as_slice()));
 
         // Exercise multi-chunk Base64Display (chunk boundary at 96 bytes) and
-        // round-trip across every remainder class.
-        for len in 0..=260 {
-            let input: Vec<u8> = (0..len)
-                .map(|i| u8::try_from((i * 37 + 11) & 0xFF).expect("masked to u8"))
-                .collect();
-            let std_enc = encode(&input);
-            let url_enc = encode_url(&input);
+        // round-trip across every remainder class without heap allocation.
+        let mut raw_buf = [0u8; 260];
+        let mut std_buf = [0u8; 512];
+        let mut url_buf = [0u8; 512];
+        let mut round_buf = [0u8; 260];
 
-            assert_eq!(display(&input).to_string(), std_enc);
-            assert_eq!(Engine::URL_SAFE_NO_PAD.display(&input).to_string(), url_enc);
-            assert_eq!(decode(&std_enc).expect("std round-trip"), input);
-            assert_eq!(decode_url(&url_enc).expect("url round-trip"), input);
+        for len in 0..=260 {
+            for (i, slot) in raw_buf[..len].iter_mut().enumerate() {
+                *slot = u8::try_from((i * 37 + 11) & 0xFF).expect("masked to u8");
+            }
+            let input = &raw_buf[..len];
+            let std_enc = Engine::STANDARD
+                .encode_slice(input, &mut std_buf)
+                .expect("fits");
+            let url_enc = Engine::URL_SAFE_NO_PAD
+                .encode_slice(input, &mut url_buf)
+                .expect("fits");
+
+            assert_eq!(format_display::<512>(display(input)).as_str(), std_enc);
+            assert_eq!(
+                format_display::<512>(Engine::URL_SAFE_NO_PAD.display(input)).as_str(),
+                url_enc
+            );
+            assert_eq!(
+                Engine::STANDARD.decode_slice(std_enc.as_bytes(), &mut round_buf),
+                Ok(input)
+            );
+            assert_eq!(
+                Engine::URL_SAFE_NO_PAD.decode_slice(url_enc.as_bytes(), &mut round_buf),
+                Ok(input)
+            );
         }
     }
 
@@ -641,19 +810,22 @@ mod tests {
         assert_eq!(Engine::STANDARD.padding(), Padding::Padded);
 
         assert_eq!(Alphabet::new("short"), Err(AlphabetError::InvalidLength(5)));
-        let mut with_space = STANDARD_ALPHABET.as_bytes().to_vec();
+        let mut with_space = [0u8; 64];
+        with_space.copy_from_slice(STANDARD_ALPHABET.as_bytes());
         with_space[63] = b' ';
         assert_eq!(
             Alphabet::new(core::str::from_utf8(&with_space).expect("ascii")),
             Err(AlphabetError::NonGraphicAscii(b' '))
         );
-        let mut with_pad = STANDARD_ALPHABET.as_bytes().to_vec();
+        let mut with_pad = [0u8; 64];
+        with_pad.copy_from_slice(STANDARD_ALPHABET.as_bytes());
         with_pad[63] = b'=';
         assert_eq!(
             Alphabet::new(core::str::from_utf8(&with_pad).expect("ascii")),
             Err(AlphabetError::ReservedPaddingByte)
         );
-        let mut with_dup = STANDARD_ALPHABET.as_bytes().to_vec();
+        let mut with_dup = [0u8; 64];
+        with_dup.copy_from_slice(STANDARD_ALPHABET.as_bytes());
         with_dup[63] = b'A';
         assert_eq!(
             Alphabet::new(core::str::from_utf8(&with_dup).expect("ascii")),
@@ -665,51 +837,94 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     fn strict_rejection_and_slice_bounds() {
         let opt = Engine::new(Alphabet::STANDARD, Padding::Optional);
+        let mut out = [0u8; 16];
+        let decode_std = |s: &str| {
+            let mut buf = [0u8; 16];
+            Engine::STANDARD
+                .decode_slice(s.as_bytes(), &mut buf)
+                .map(|b| b.len())
+        };
+        let decode_nopad = |s: &str| {
+            let mut buf = [0u8; 16];
+            Engine::STANDARD_NO_PAD
+                .decode_slice(s.as_bytes(), &mut buf)
+                .map(|b| b.len())
+        };
+        let decode_opt = |s: &str| {
+            let mut buf = [0u8; 16];
+            opt.decode_slice(s.as_bytes(), &mut buf).map(|b| b.len())
+        };
 
         // Invalid lengths
-        assert_eq!(decode("A"), Err(DecodeError::InvalidLength(1)));
-        assert_eq!(decode("Zg"), Err(DecodeError::InvalidLength(2)));
-        assert_eq!(decode("Zm8"), Err(DecodeError::InvalidLength(3)));
-        assert_eq!(Engine::STANDARD_NO_PAD.decode("A"), Err(DecodeError::InvalidLength(1)));
-        assert_eq!(Engine::STANDARD_NO_PAD.decode("Zm9vA"), Err(DecodeError::InvalidLength(5)));
-        assert_eq!(opt.decode("A"), Err(DecodeError::InvalidLength(1)));
+        assert_eq!(decode_std("A"), Err(DecodeSliceError::Decode(DecodeError::InvalidLength(1))));
+        assert_eq!(decode_std("Zg"), Err(DecodeSliceError::Decode(DecodeError::InvalidLength(2))));
+        assert_eq!(decode_std("Zm8"), Err(DecodeSliceError::Decode(DecodeError::InvalidLength(3))));
+        assert_eq!(decode_nopad("A"), Err(DecodeSliceError::Decode(DecodeError::InvalidLength(1))));
+        assert_eq!(
+            decode_nopad("Zm9vA"),
+            Err(DecodeSliceError::Decode(DecodeError::InvalidLength(5)))
+        );
+        assert_eq!(decode_opt("A"), Err(DecodeSliceError::Decode(DecodeError::InvalidLength(1))));
 
         // Malformed padding
         for bad_pad in ["====", "A===", "=AAA", "A=AA", "AB=A", "Zg==Zm9v"] {
-            assert_eq!(decode(bad_pad), Err(DecodeError::InvalidPadding), "input: {bad_pad}");
-            assert_eq!(opt.decode(bad_pad), Err(DecodeError::InvalidPadding), "input: {bad_pad}");
+            assert_eq!(
+                decode_std(bad_pad),
+                Err(DecodeSliceError::Decode(DecodeError::InvalidPadding)),
+                "input: {bad_pad}"
+            );
+            assert_eq!(
+                decode_opt(bad_pad),
+                Err(DecodeSliceError::Decode(DecodeError::InvalidPadding)),
+                "input: {bad_pad}"
+            );
         }
-        assert_eq!(opt.decode("Zg="), Err(DecodeError::InvalidPadding));
-        assert_eq!(opt.decode("Zm9v=="), Err(DecodeError::InvalidPadding));
-        assert_eq!(Engine::STANDARD_NO_PAD.decode("Zg=="), Err(DecodeError::InvalidPadding));
-        assert_eq!(Engine::STANDARD_NO_PAD.decode("Zm8="), Err(DecodeError::InvalidPadding));
+        assert_eq!(decode_opt("Zg="), Err(DecodeSliceError::Decode(DecodeError::InvalidPadding)));
+        assert_eq!(
+            decode_opt("Zm9v=="),
+            Err(DecodeSliceError::Decode(DecodeError::InvalidPadding))
+        );
+        assert_eq!(
+            decode_nopad("Zg=="),
+            Err(DecodeSliceError::Decode(DecodeError::InvalidPadding))
+        );
+        assert_eq!(
+            decode_nopad("Zm8="),
+            Err(DecodeSliceError::Decode(DecodeError::InvalidPadding))
+        );
 
         // Invalid characters with exact offsets
         assert_eq!(
-            decode("Zm$v"),
-            Err(DecodeError::InvalidByte {
+            Engine::STANDARD.decode_slice(b"Zm$v", &mut out),
+            Err(DecodeSliceError::Decode(DecodeError::InvalidByte {
                 offset: 2,
                 byte: b'$'
-            })
+            }))
         );
         assert_eq!(
-            decode("!==="),
-            Err(DecodeError::InvalidByte {
+            Engine::STANDARD.decode_slice(b"!===", &mut out),
+            Err(DecodeSliceError::Decode(DecodeError::InvalidByte {
                 offset: 0,
                 byte: b'!'
-            })
+            }))
         );
 
         // Non-canonical trailing bits (RFC 4648 §3.5)
-        assert_eq!(decode("Zh=="), Err(DecodeError::TrailingBits { offset: 1 }));
         assert_eq!(
-            Engine::STANDARD_NO_PAD.decode("Zh"),
-            Err(DecodeError::TrailingBits { offset: 1 })
+            decode_std("Zh=="),
+            Err(DecodeSliceError::Decode(DecodeError::TrailingBits { offset: 1 }))
         );
-        assert_eq!(decode("Zm9="), Err(DecodeError::TrailingBits { offset: 2 }));
         assert_eq!(
-            Engine::STANDARD_NO_PAD.decode("Zm9"),
-            Err(DecodeError::TrailingBits { offset: 2 })
+            decode_nopad("Zh"),
+            Err(DecodeSliceError::Decode(DecodeError::TrailingBits { offset: 1 }))
+        );
+        assert_eq!(
+            decode_std("Zm9="),
+            Err(DecodeSliceError::Decode(DecodeError::TrailingBits { offset: 2 }))
+        );
+        assert_eq!(
+            decode_nopad("Zm9"),
+            Err(DecodeSliceError::Decode(DecodeError::TrailingBits { offset: 2 }))
         );
 
         // Slice bounds checks
@@ -732,5 +947,33 @@ mod tests {
                 byte: b'$'
             }))
         );
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn alloc_helpers() {
+        let data = [0xFB, 0xFF, 0xBF, 0xFE];
+        assert_eq!(encode(data), "+/+//g==");
+        assert_eq!(encode_url(data), "-_-__g");
+        assert_eq!(decode("+/+//g==").expect("valid standard"), data);
+        assert_eq!(decode_url("-_-__g").expect("valid url-safe"), data);
+        assert_eq!(Engine::URL_SAFE.encode(data), "-_-__g==");
+        assert_eq!(
+            Engine::URL_SAFE
+                .decode("-_-__g==")
+                .expect("valid url-safe padded"),
+            data
+        );
+
+        for len in 0..=260 {
+            let input: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i * 37 + 11) & 0xFF).expect("masked to u8"))
+                .collect();
+            let std_enc = encode(&input);
+            let url_enc = encode_url(&input);
+            assert_eq!(decode(&std_enc).expect("std round-trip"), input);
+            assert_eq!(decode_url(&url_enc).expect("url round-trip"), input);
+        }
     }
 }

@@ -20,12 +20,17 @@
 // limitations under the License.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
 //! URL- and chunking-safe Base64 encoding for fixed-size identifiers, extended
 //! with human-readable identifiers (HRI) and mnemonic checksums, alongside
 //! compact, auditable RFC 4648 [`base64`] and phonetic [`mnemonic`]
 //! implementations.
+//!
+//! This crate is `#![no_std]` and strictly `no-alloc` by default. Enable the
+//! `alloc` feature for `String`/`Vec`-returning convenience helpers, or `std`
+//! to enable standard-library support in dependencies.
 //!
 //! Baid64 ([`baid64`]) uses the 64-character alphabet [`BAID64_ALPHABET`]
 //! (`A-Za-z0-9_~`), avoiding `-`, `:`, `#`, and `=` so identifiers can be
@@ -81,6 +86,9 @@
 //! assert!(encoded.starts_with("contract:"));
 //! assert_eq!(encoded.parse::<ContractId>().unwrap(), id);
 //! ```
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
 
 pub mod baid64;
 pub mod base64;
