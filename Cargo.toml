@@ -18,8 +18,7 @@ name = "baid64"
 
 [dependencies]
 amplify = { version = "5.0.0-beta.5", default-features = false, features = ["std", "derive"] }
-base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-sha2 = { version = "0.11.3", default-features = false }
+cypherhash = "0.1.0"
 mnemonic = "1.1.1"
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
