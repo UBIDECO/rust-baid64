@@ -6,19 +6,41 @@ keywords = ["base64", "encoding", "mnemonic"]
 categories = ["encoding", "value-formatting", "command-line-utilities"]
 readme = "README.md"
 authors = ["Dr. Maxim Orlovsky <orlovsky@ubideco.org>"]
-homepage = "https://github.com/UBIDECO/rust-baid64"
 repository = "https://github.com/UBIDECO/rust-baid64"
-rust-version = "1.66.0"
-edition = "2021"
+documentation = "https://docs.rs/baid64"
+rust-version = "1.100.0"
+edition = "2024"
 license = "Apache-2.0"
+include = ["Cargo.toml", "README.md", "LICENSE", "SECURITY.md", "src/**"]
 
 [lib]
+name = "baid64"
 
 [dependencies]
-amplify = "4.8.0"
-base64 = "0.22.1"
-sha2 = "0.10.8"
+amplify = { version = "5.0.0-beta.5", default-features = false, features = ["std", "derive"] }
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.3", default-features = false }
 mnemonic = "1.1.1"
 
-[dev-dependencies]
-wasm-bindgen-test = "0.2"
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+non_ascii_idents = "deny"
+trivial_numeric_casts = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+mem_forget = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
