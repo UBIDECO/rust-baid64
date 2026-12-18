@@ -13,6 +13,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "amplify_derive"
+version = "5.0.0-beta.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "584ace1bb566c4b0f2bb24d5e5fa74c0208a9581c1c328587e321e8621ab440f"
+dependencies = [
+ "amplify_syn",
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "amplify_io"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773b93ee0209dd7352cceb5bedeeb7d9915be76138a04f8a69b23ba8fae6d6"
+
+[[package]]
 name = "amplify_serde"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -43,6 +61,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "amplify_syn"
+version = "3.0.0-beta.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf9a7a6bdfb68d50a205f1aa79d16e20b1036b0c859bcd7316ecc57261e4c7e8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -52,6 +81,8 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 name = "baid64"
 version = "0.5.0"
 dependencies = [
+ "amplify_derive",
+ "amplify_io",
  "amplify_str",
  "cypherhash",
  "wasm-bindgen-test",
@@ -87,9 +118,12 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "cypherhash"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c5587e2717f34995a6639af265646851e0a506b4367f74ce2020075a45c9d60"
+checksum = "64a786089dd8d30516c6771aeb494c740ad23cbd1142bae18fbcf8c010613c67"
+dependencies = [
+ "amplify_io",
+]
 
 [[package]]
 name = "find-msvc-tools"

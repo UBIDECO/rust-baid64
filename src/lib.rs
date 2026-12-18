@@ -29,8 +29,9 @@
 //! implementations.
 //!
 //! This crate is `#![no_std]` and strictly `no-alloc` by default. Enable the
-//! `alloc` feature for `String`/`Vec`-returning convenience helpers, or `std`
-//! to enable standard-library support in dependencies.
+//! `amplify_io` feature for zero-allocation streaming `Read`/`Write` helpers,
+//! `alloc` for `String`/`Vec`-returning convenience helpers, or `std` to enable
+//! standard-library support in dependencies.
 //!
 //! Baid64 ([`baid64`]) uses the 64-character alphabet [`BAID64_ALPHABET`]
 //! (`A-Za-z0-9_~`), avoiding `-`, `:`, `#`, and `=` so identifiers can be
@@ -89,11 +90,41 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
+/// Re-export of the optional `amplify_io` dependency.
+#[cfg(feature = "amplify_io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+pub extern crate amplify_io;
+
+#[cfg(feature = "amplify_io")]
+mod io {
+    use amplify_io::traits::Read;
+    use amplify_io::{ErrorKind, IoError, IoResult, StaticIoError};
+
+    pub(crate) fn read_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> IoResult<usize> {
+        loop {
+            match reader.read(buf) {
+                Ok(n) if n > buf.len() => {
+                    static OVERREPORT: StaticIoError = StaticIoError::new(
+                        ErrorKind::InvalidData,
+                        "inner reader reported more bytes than requested buffer slice",
+                    );
+                    return Err(IoError::from_static(&OVERREPORT));
+                }
+                Ok(n) => return Ok(n),
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
 
 pub mod baid64;
 pub mod base64;
 pub mod mnemonic;
 
+#[cfg(feature = "amplify_io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+pub use baid64::Baid64IoError;
 pub use baid64::{
     BAID64_ALPHABET, Baid64Display, Baid64ParseError, DisplayBaid64, FromBaid64Str, HRI_MAX_LEN,
     ID_MAX_LEN, ID_MIN_LEN, is_valid_hri,

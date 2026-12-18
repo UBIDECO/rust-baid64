@@ -21,6 +21,18 @@
 
 //! URL- and chunking-safe Base64 encoding for fixed-size identifiers, extended
 //! with human-readable identifiers (HRI) and mnemonic checksums.
+#![cfg_attr(
+    feature = "amplify_io",
+    doc = "With the `amplify_io` feature enabled, zero-allocation streaming helpers \
+           ([`Baid64Display::write_to`], [`DisplayBaid64::write_baid64`], \
+           [`FromBaid64Str::from_baid64_reader`]) are available."
+)]
+#![cfg_attr(
+    not(feature = "amplify_io"),
+    doc = "Enabling the `amplify_io` feature adds zero-allocation streaming helpers \
+           (`Baid64Display::write_to`, `DisplayBaid64::write_baid64`, \
+           `FromBaid64Str::from_baid64_reader`)."
+)]
 
 #[cfg(feature = "alloc")]
 use alloc::borrow::ToOwned;
@@ -29,10 +41,19 @@ use alloc::string::{String, ToString};
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};
 
+use amplify_derive::{Display, Error, From};
+#[cfg(feature = "amplify_io")]
+use amplify_io::traits::{Read, Write};
+#[cfg(feature = "amplify_io")]
+use amplify_io::{IoError, IoResult};
 use amplify_str::{AsciiError, AsciiPrintable, AsciiStr, astr};
 use cypherhash::{Sha256, sha256};
 
+#[cfg(feature = "amplify_io")]
+use crate::base64;
 use crate::base64::{Alphabet, DecodeError, DecodeSliceError, Engine, Padding};
+#[cfg(feature = "amplify_io")]
+use crate::io::read_chunk;
 use crate::mnemonic::{self, WordTriple};
 
 /// Minimum allowed byte length for a Baid64 identifier payload.
@@ -197,12 +218,25 @@ pub trait DisplayBaid64<const LEN: usize = 32> {
     fn fmt_baid64(&self, f: &mut Formatter<'_>) -> fmt::Result {
         Display::fmt(&self.display_baid64(), f)
     }
+
+    /// Streams the Baid64-formatted representation directly into `writer`
+    /// without heap allocation, returning the number of bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`IoError`] returned by `writer`.
+    #[cfg(feature = "amplify_io")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+    fn write_baid64<W: Write>(&self, writer: &mut W) -> IoResult<usize> {
+        self.display_baid64().write_to(writer)
+    }
 }
 
 /// Errors occurring during Baid64 string parsing.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error, From)]
+#[display(doc_comments)]
 pub enum Baid64ParseError {
-    /// input length `{len}` exceeds maximum allowed Baid64 length `{max}`.
+    /// input length {len} exceeds maximum allowed Baid64 length {max}.
     InputTooLong {
         /// Actual byte length of the input string.
         len: usize,
@@ -211,9 +245,11 @@ pub enum Baid64ParseError {
     },
 
     /// invalid ASCII character in Baid64 string.
+    #[from]
+    #[display(inner)]
     Ascii(AsciiError),
 
-    /// invalid human-readable prefix of length `{found_len}` (`{expected}` is
+    /// invalid human-readable prefix of length {found_len} ({expected} is
     /// expected).
     InvalidHri {
         /// Expected HRI prefix defined by the target type.
@@ -222,13 +258,13 @@ pub enum Baid64ParseError {
         found_len: usize,
     },
 
-    /// invalid chunking hyphen in Baid64 string at offset `{offset}`.
+    /// invalid chunking hyphen in Baid64 string at offset {offset}.
     InvalidChunking {
         /// Zero-based byte offset of the malformed hyphen in the input string.
         offset: usize,
     },
 
-    /// invalid decoded payload length `{actual}` bytes (expected `{expected}`
+    /// invalid decoded payload length {actual} bytes (expected {expected}
     /// bytes, with optional 4-byte embedded checksum).
     InvalidLen {
         /// Expected raw payload byte length (`LEN`).
@@ -237,8 +273,8 @@ pub enum Baid64ParseError {
         actual: usize,
     },
 
-    /// invalid checksum value - expected `{expected:#x}` while found
-    /// `{found:#x}`.
+    /// invalid checksum value - expected {expected:#x} while found
+    /// {found:#x}.
     InvalidChecksum {
         /// Expected 32-bit little-endian checksum computed from HRI and
         /// payload.
@@ -247,83 +283,62 @@ pub enum Baid64ParseError {
         found: u32,
     },
 
-    /// invalid mnemonic checksum length of `{len}` bytes (expected `4` bytes).
+    /// invalid mnemonic checksum length of {len} bytes (expected 4 bytes).
     InvalidMnemonicLen {
         /// Decoded byte length of the mnemonic checksum suffix.
         len: usize,
     },
 
     /// invalid mnemonic checksum encoding.
+    #[from]
+    #[display(inner)]
     InvalidMnemonic(mnemonic::DecodeError),
 
     /// invalid Base64 payload encoding.
+    #[from]
+    #[display(inner)]
     Base64(DecodeError),
 
     /// Baid64 payload failed type-specific validation.
     InvalidPayload,
 }
 
-impl Display for Baid64ParseError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InputTooLong { len, max } => {
-                write!(f, "input length {len} exceeds maximum allowed Baid64 length {max}")
-            }
-            Self::Ascii(err) => Display::fmt(err, f),
-            Self::InvalidHri {
-                expected,
-                found_len,
-            } => {
-                write!(
-                    f,
-                    "invalid human-readable prefix of length {found_len} ({expected} is expected)"
-                )
-            }
-            Self::InvalidChunking { offset } => {
-                write!(f, "invalid chunking hyphen in Baid64 string at offset {offset}")
-            }
-            Self::InvalidLen { expected, actual } => {
-                write!(
-                    f,
-                    "invalid decoded payload length {actual} bytes (expected {expected} or {} \
-                     bytes)",
-                    expected + 4
-                )
-            }
-            Self::InvalidChecksum { expected, found } => {
-                write!(f, "invalid checksum value - expected {expected:#x} while found {found:#x}")
-            }
-            Self::InvalidMnemonicLen { len } => {
-                write!(f, "invalid mnemonic checksum length of {len} bytes (expected 4 bytes)")
-            }
-            Self::InvalidMnemonic(err) => Display::fmt(err, f),
-            Self::Base64(err) => Display::fmt(err, f),
-            Self::InvalidPayload => f.write_str("Baid64 payload failed type-specific validation"),
+/// Errors occurring during streaming Baid64 parsing over `amplify_io` streams.
+#[cfg(feature = "amplify_io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Display, Error, From)]
+#[display(inner)]
+pub enum Baid64IoError {
+    /// Input failed Baid64 syntax, checksum, or payload validation.
+    #[from]
+    #[from(AsciiError)]
+    #[from(DecodeError)]
+    #[from(mnemonic::DecodeError)]
+    Parse(Baid64ParseError),
+
+    /// Stream I/O error.
+    #[from]
+    Io(IoError),
+}
+
+#[cfg(feature = "amplify_io")]
+impl From<base64::DecodeIoError> for Baid64IoError {
+    fn from(err: base64::DecodeIoError) -> Self {
+        match err {
+            base64::DecodeIoError::Decode(e) => Self::Parse(e.into()),
+            base64::DecodeIoError::Io(e) => Self::Io(e),
         }
     }
 }
 
-impl Error for Baid64ParseError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Ascii(err) => Some(err),
-            Self::InvalidMnemonic(err) => Some(err),
-            Self::Base64(err) => Some(err),
-            _ => None,
+#[cfg(feature = "amplify_io")]
+impl From<mnemonic::DecodeIoError> for Baid64IoError {
+    fn from(err: mnemonic::DecodeIoError) -> Self {
+        match err {
+            mnemonic::DecodeIoError::Decode(e) => Self::Parse(e.into()),
+            mnemonic::DecodeIoError::Io(e) => Self::Io(e),
         }
     }
-}
-
-impl From<AsciiError> for Baid64ParseError {
-    fn from(err: AsciiError) -> Self { Self::Ascii(err) }
-}
-
-impl From<mnemonic::DecodeError> for Baid64ParseError {
-    fn from(err: mnemonic::DecodeError) -> Self { Self::InvalidMnemonic(err) }
-}
-
-impl From<DecodeError> for Baid64ParseError {
-    fn from(err: DecodeError) -> Self { Self::Base64(err) }
 }
 
 fn decode_mnemonic_checksum(sfx: &str) -> Result<[u8; 4], Baid64ParseError> {
@@ -532,6 +547,334 @@ where
 
         Self::try_from(payload).map_err(|_| Baid64ParseError::InvalidPayload)
     }
+
+    /// Streams and parses a Baid64 identifier from `reader` using fixed stack
+    /// buffers, without buffering the full encoded string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Baid64IoError::Parse`] on invalid Baid64 syntax, length,
+    /// checksum, or `TryFrom` validation, or [`Baid64IoError::Io`] if `reader`
+    /// fails.
+    #[cfg(feature = "amplify_io")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+    fn from_baid64_reader<R: Read>(reader: &mut R) -> Result<Self, Baid64IoError> {
+        const {
+            assert!(
+                LEN >= ID_MIN_LEN && LEN <= ID_MAX_LEN,
+                "Baid64 id payload length must be within ID_MIN_LEN..=ID_MAX_LEN"
+            );
+            assert!(is_valid_hri(Self::HRI), "invalid Baid64 HRI");
+            assert!(
+                !Self::CHUNKING || (Self::CHUNK_FIRST > 0 && Self::CHUNK_LEN > 0),
+                "Baid64 chunk sizes must be non-zero when chunking is enabled"
+            );
+        }
+
+        let max_len = const { max_baid64_str_len(LEN) };
+        let mut parser = Baid64ReaderParser::<LEN>::new(Self::HRI, max_len);
+        let mut chunk = [0u8; 128];
+        loop {
+            let n = read_chunk(reader, &mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            parser.feed(&chunk[..n])?;
+        }
+        let payload = parser.finish()?;
+        Self::try_from(payload).map_err(|_| Baid64ParseError::InvalidPayload.into())
+    }
+}
+
+#[cfg(feature = "amplify_io")]
+enum ParserStage {
+    Prefix {
+        buf: [u8; HRI_MAX_LEN + 1],
+        len: usize,
+    },
+    Body,
+    Mnemonic {
+        decoder: mnemonic::StreamDecoder,
+        out: [u8; 4],
+        out_len: usize,
+    },
+}
+
+#[cfg(feature = "amplify_io")]
+struct Baid64ReaderParser<const LEN: usize> {
+    expected_hri: &'static str,
+    max_len: usize,
+    pos: usize,
+    stage: ParserStage,
+    body_offset: usize,
+    body_bytes_seen: usize,
+    prev_hyphen: bool,
+    stripped_len: usize,
+    q: [u8; 4],
+    q_len: usize,
+    quantum_start: usize,
+    payload: [u8; LEN],
+    embedded: [u8; 4],
+    total_dec: usize,
+}
+
+#[cfg(feature = "amplify_io")]
+impl<const LEN: usize> Baid64ReaderParser<LEN> {
+    const fn new(expected_hri: &'static str, max_len: usize) -> Self {
+        Self {
+            expected_hri,
+            max_len,
+            pos: 0,
+            stage: ParserStage::Prefix {
+                buf: [0u8; HRI_MAX_LEN + 1],
+                len: 0,
+            },
+            body_offset: 0,
+            body_bytes_seen: 0,
+            prev_hyphen: false,
+            stripped_len: 0,
+            q: [0u8; 4],
+            q_len: 0,
+            quantum_start: 0,
+            payload: [0u8; LEN],
+            embedded: [0u8; 4],
+            total_dec: 0,
+        }
+    }
+
+    fn push_decoded(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.total_dec < LEN {
+                self.payload[self.total_dec] = byte;
+            } else if self.total_dec < LEN + 4 {
+                self.embedded[self.total_dec - LEN] = byte;
+            }
+            self.total_dec += 1;
+        }
+    }
+
+    fn resolve_prefix(&mut self, prefix: &[u8]) -> Result<(), Baid64IoError> {
+        if let Some(colon_idx) = prefix.iter().rposition(|&c| c == b':') {
+            if &prefix[..colon_idx] != self.expected_hri.as_bytes() {
+                return Err(Baid64ParseError::InvalidHri {
+                    expected: self.expected_hri,
+                    found_len: colon_idx,
+                }
+                .into());
+            }
+            self.body_offset = colon_idx + 1;
+            for (i, &c) in prefix[colon_idx + 1..].iter().enumerate() {
+                self.feed_body_byte(c, colon_idx + 1 + i)?;
+            }
+        } else {
+            self.body_offset = 0;
+            for (i, &c) in prefix.iter().enumerate() {
+                self.feed_body_byte(c, i)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn feed_body_byte(&mut self, b: u8, abs_pos: usize) -> Result<(), Baid64IoError> {
+        if b == b':' {
+            return Err(Baid64ParseError::InvalidHri {
+                expected: self.expected_hri,
+                found_len: abs_pos,
+            }
+            .into());
+        }
+        if self.body_bytes_seen == 0 && b == b'-' {
+            return Err(Baid64ParseError::InvalidChunking {
+                offset: self.body_offset,
+            }
+            .into());
+        }
+        if self.prev_hyphen && b == b'-' {
+            return Err(Baid64ParseError::InvalidChunking { offset: abs_pos }.into());
+        }
+        self.prev_hyphen = b == b'-';
+        self.body_bytes_seen += 1;
+        if b == b'-' {
+            return Ok(());
+        }
+
+        self.stripped_len += 1;
+        self.q[self.q_len] = b;
+        self.q_len += 1;
+        if self.q_len == 4 {
+            let mut dec3 = [0u8; 3];
+            let decoded = ENGINE
+                .decode_slice(&self.q, &mut dec3)
+                .map_err(|err| match err {
+                    DecodeSliceError::Decode(e) => {
+                        Baid64ParseError::Base64(adjust_decode_error(e, self.quantum_start))
+                    }
+                    DecodeSliceError::OutputSliceTooSmall => {
+                        unreachable!("4 Base64 chars always decode to 3 bytes")
+                    }
+                })?;
+            self.push_decoded(decoded);
+            self.quantum_start += 4;
+            self.q_len = 0;
+        }
+        Ok(())
+    }
+
+    fn finish_body(&mut self, end_pos: usize) -> Result<(), Baid64IoError> {
+        if self.body_bytes_seen > 0 && self.prev_hyphen {
+            return Err(Baid64ParseError::InvalidChunking {
+                offset: end_pos - 1,
+            }
+            .into());
+        }
+        if self.stripped_len == 0 {
+            return Err(Baid64ParseError::InvalidLen {
+                expected: LEN,
+                actual: 0,
+            }
+            .into());
+        }
+        if self.stripped_len % 4 == 1 {
+            return Err(
+                Baid64ParseError::Base64(DecodeError::InvalidLength(self.stripped_len)).into()
+            );
+        }
+        if self.q_len > 0 {
+            let mut dec3 = [0u8; 3];
+            let decoded = ENGINE
+                .decode_slice(&self.q[..self.q_len], &mut dec3)
+                .map_err(|err| match err {
+                    DecodeSliceError::Decode(e) => {
+                        Baid64ParseError::Base64(adjust_decode_error(e, self.quantum_start))
+                    }
+                    DecodeSliceError::OutputSliceTooSmall => {
+                        unreachable!("2 or 3 Base64 chars always decode to <= 2 bytes")
+                    }
+                })?;
+            self.push_decoded(decoded);
+        }
+        Ok(())
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Result<(), Baid64IoError> {
+        for &b in chunk {
+            if self.pos >= self.max_len {
+                return Err(Baid64ParseError::InputTooLong {
+                    len: self.pos + 1,
+                    max: self.max_len,
+                }
+                .into());
+            }
+            if let Err(cause) = AsciiPrintable::try_from(b) {
+                return Err(Baid64ParseError::Ascii(AsciiError {
+                    pos: self.pos,
+                    cause,
+                })
+                .into());
+            }
+
+            match &mut self.stage {
+                ParserStage::Prefix { buf, len } => {
+                    if b == b'#' {
+                        let prefix = *buf;
+                        let prefix_len = *len;
+                        self.resolve_prefix(&prefix[..prefix_len])?;
+                        self.finish_body(self.pos)?;
+                        self.stage = ParserStage::Mnemonic {
+                            decoder: mnemonic::StreamDecoder::new(),
+                            out: [0u8; 4],
+                            out_len: 0,
+                        };
+                    } else {
+                        buf[*len] = b;
+                        *len += 1;
+                        if *len == HRI_MAX_LEN + 1 {
+                            let prefix = *buf;
+                            self.resolve_prefix(&prefix)?;
+                            self.stage = ParserStage::Body;
+                        }
+                    }
+                }
+                ParserStage::Body => {
+                    if b == b'#' {
+                        self.finish_body(self.pos)?;
+                        self.stage = ParserStage::Mnemonic {
+                            decoder: mnemonic::StreamDecoder::new(),
+                            out: [0u8; 4],
+                            out_len: 0,
+                        };
+                    } else {
+                        self.feed_body_byte(b, self.pos)?;
+                    }
+                }
+                ParserStage::Mnemonic {
+                    decoder,
+                    out,
+                    out_len,
+                } => {
+                    decoder.feed_with(&[b], |bytes| {
+                        for &byte in bytes {
+                            if *out_len < 4 {
+                                out[*out_len] = byte;
+                            }
+                            *out_len += 1;
+                        }
+                        Ok::<_, Baid64IoError>(())
+                    })?;
+                }
+            }
+
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<[u8; LEN], Baid64IoError> {
+        let mnemo_checksum = match self.stage {
+            ParserStage::Prefix { buf, len } => {
+                self.resolve_prefix(&buf[..len])?;
+                self.finish_body(self.pos)?;
+                None
+            }
+            ParserStage::Body => {
+                self.finish_body(self.pos)?;
+                None
+            }
+            ParserStage::Mnemonic {
+                decoder,
+                mut out,
+                mut out_len,
+            } => {
+                decoder.finish_with(|bytes| {
+                    for &byte in bytes {
+                        if out_len < 4 {
+                            out[out_len] = byte;
+                        }
+                        out_len += 1;
+                    }
+                    Ok::<_, Baid64IoError>(())
+                })?;
+                if out_len != 4 {
+                    return Err(Baid64ParseError::InvalidMnemonicLen { len: out_len }.into());
+                }
+                Some(out)
+            }
+        };
+
+        if self.total_dec != LEN && self.total_dec != LEN + 4 {
+            return Err(Baid64ParseError::InvalidLen {
+                expected: LEN,
+                actual: self.total_dec,
+            }
+            .into());
+        }
+
+        let embedded = (self.total_dec == LEN + 4).then_some(self.embedded);
+        let expected = u32::from_le_bytes(check(self.expected_hri, &self.payload));
+        verify_checksum(embedded, expected)?;
+        verify_checksum(mnemo_checksum, expected)?;
+        Ok(self.payload)
+    }
 }
 
 /// Configurable formatter wrapper for Baid64-encoded payloads.
@@ -676,56 +1019,55 @@ impl<const LEN: usize> Baid64Display<LEN> {
     /// Returns the raw identifier payload bytes.
     #[must_use]
     pub const fn payload(&self) -> [u8; LEN] { self.payload }
-}
 
-struct ChunkedWriter<'a, 'b> {
-    f: &'a mut Formatter<'b>,
-    chunking: bool,
-    rem_in_chunk: usize,
-    chunk_len: usize,
-}
-
-impl<'a, 'b> ChunkedWriter<'a, 'b> {
-    fn new(f: &'a mut Formatter<'b>, chunking: bool, chunk_first: usize, chunk_len: usize) -> Self {
-        let first = if chunk_first > 0 {
-            chunk_first
+    /// Computes the exact formatted byte length of this [`Baid64Display`] using
+    /// its configured prefix, chunking, embedded checksum, and mnemonic
+    /// settings.
+    #[must_use]
+    pub const fn encoded_len(&self) -> usize {
+        let prefix_len = if self.prefix { self.hri.len() + 1 } else { 0 };
+        let raw_len = if self.embed_checksum { LEN + 4 } else { LEN };
+        let b64_len = encoded_b64_len(raw_len);
+        let hyphens = if self.chunking && self.chunk_len > 0 && b64_len > self.chunk_first {
+            let rem = b64_len - self.chunk_first;
+            1 + (rem - 1) / self.chunk_len
         } else {
-            chunk_len
+            0
         };
-        Self {
-            f,
-            chunking: chunking && chunk_len > 0,
-            rem_in_chunk: first,
-            chunk_len,
-        }
+        let suffix_len = if self.suffix {
+            1 + self.mnemonic.len()
+        } else {
+            0
+        };
+        prefix_len + b64_len + hyphens + suffix_len
     }
 
-    fn write_b64(&mut self, mut s: &str) -> fmt::Result {
-        if !self.chunking {
-            return self.f.write_str(s);
-        }
-        while !s.is_empty() {
-            if self.rem_in_chunk == 0 {
-                self.f.write_str("-")?;
-                self.rem_in_chunk = self.chunk_len;
-            }
-            let take = s.len().min(self.rem_in_chunk);
-            let (head, tail) = s.split_at(take);
-            self.f.write_str(head)?;
-            self.rem_in_chunk -= take;
-            s = tail;
-        }
-        Ok(())
+    /// Streams the formatted Baid64 representation directly into `writer`
+    /// without heap allocation, returning the number of bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`IoError`] returned by `writer`.
+    #[cfg(feature = "amplify_io")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+    pub fn write_to<W: Write>(&self, writer: &mut W) -> IoResult<usize> {
+        let mut sink = IoSink { writer, written: 0 };
+        self.write_into_sink(&mut sink, self.prefix, self.suffix)?;
+        Ok(sink.written)
     }
-}
 
-impl<const LEN: usize> Display for Baid64Display<LEN> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        if self.prefix != f.sign_minus() {
-            write!(f, "{}:", self.hri)?;
+    fn write_into_sink<S: Baid64Sink>(
+        &self,
+        sink: &mut S,
+        prefix: bool,
+        suffix: bool,
+    ) -> Result<(), S::Error> {
+        if prefix {
+            sink.write_str_part(self.hri)?;
+            sink.write_str_part(":")?;
         }
 
-        let mut writer = ChunkedWriter::new(f, self.chunking, self.chunk_first, self.chunk_len);
+        let mut writer = ChunkedWriter::new(sink, self.chunking, self.chunk_first, self.chunk_len);
         let mut enc_buf = [0u8; 128];
         let full_triplets = (LEN / 3) * 3;
         for chunk in self.payload[..full_triplets].chunks(96) {
@@ -751,11 +1093,89 @@ impl<const LEN: usize> Display for Baid64Display<LEN> {
             writer.write_b64(s)?;
         }
 
-        if self.suffix != f.alternate() {
-            write!(f, "#{}", self.mnemonic)?;
+        if suffix {
+            sink.write_str_part("#")?;
+            sink.write_str_part(self.mnemonic.as_str())?;
         }
 
         Ok(())
+    }
+}
+
+trait Baid64Sink {
+    type Error;
+    fn write_str_part(&mut self, s: &str) -> Result<(), Self::Error>;
+}
+
+impl Baid64Sink for Formatter<'_> {
+    type Error = fmt::Error;
+
+    fn write_str_part(&mut self, s: &str) -> fmt::Result { self.write_str(s) }
+}
+
+#[cfg(feature = "amplify_io")]
+struct IoSink<'a, W: Write> {
+    writer: &'a mut W,
+    written: usize,
+}
+
+#[cfg(feature = "amplify_io")]
+impl<W: Write> Baid64Sink for IoSink<'_, W> {
+    type Error = IoError;
+
+    fn write_str_part(&mut self, s: &str) -> IoResult<()> {
+        self.writer.write_all(s.as_bytes())?;
+        self.written += s.len();
+        Ok(())
+    }
+}
+
+struct ChunkedWriter<'a, S> {
+    sink: &'a mut S,
+    chunking: bool,
+    rem_in_chunk: usize,
+    chunk_len: usize,
+}
+
+impl<'a, S: Baid64Sink> ChunkedWriter<'a, S> {
+    fn new(sink: &'a mut S, chunking: bool, chunk_first: usize, chunk_len: usize) -> Self {
+        let first = if chunk_first > 0 {
+            chunk_first
+        } else {
+            chunk_len
+        };
+        Self {
+            sink,
+            chunking: chunking && chunk_len > 0,
+            rem_in_chunk: first,
+            chunk_len,
+        }
+    }
+
+    fn write_b64(&mut self, mut s: &str) -> Result<(), S::Error> {
+        if !self.chunking {
+            return self.sink.write_str_part(s);
+        }
+        while !s.is_empty() {
+            if self.rem_in_chunk == 0 {
+                self.sink.write_str_part("-")?;
+                self.rem_in_chunk = self.chunk_len;
+            }
+            let take = s.len().min(self.rem_in_chunk);
+            let (head, tail) = s.split_at(take);
+            self.sink.write_str_part(head)?;
+            self.rem_in_chunk -= take;
+            s = tail;
+        }
+        Ok(())
+    }
+}
+
+impl<const LEN: usize> Display for Baid64Display<LEN> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let prefix = self.prefix != f.sign_minus();
+        let suffix = self.suffix != f.alternate();
+        self.write_into_sink(f, prefix, suffix)
     }
 }
 
@@ -806,13 +1226,9 @@ mod tests {
         out
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq, From)]
     struct TestBaid64 {
         payload: [u8; 32],
-    }
-
-    impl From<[u8; 32]> for TestBaid64 {
-        fn from(payload: [u8; 32]) -> Self { Self { payload } }
     }
 
     impl DisplayBaid64<32> for TestBaid64 {
@@ -837,16 +1253,9 @@ mod tests {
         fn from_str(s: &str) -> Result<Self, Self::Err> { Self::from_baid64_str(s) }
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, Display, Error)]
+    #[display("all-zero payload is forbidden")]
     struct ZeroPayloadError;
-
-    impl Display for ZeroPayloadError {
-        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-            f.write_str("all-zero payload is forbidden")
-        }
-    }
-
-    impl Error for ZeroPayloadError {}
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct NonZeroId([u8; 8]);
@@ -877,12 +1286,8 @@ mod tests {
 
     impl FromBaid64Str<8> for NonZeroId {}
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq, From)]
     struct LargeId([u8; 128]);
-
-    impl From<[u8; 128]> for LargeId {
-        fn from(value: [u8; 128]) -> Self { Self(value) }
-    }
 
     impl DisplayBaid64<128> for LargeId {
         const HRI: &'static str = "large";
@@ -1185,6 +1590,10 @@ mod tests {
         // Custom chunk sizes via `use_chunking_with`.
         let custom = Baid64Display::new("custom", [1, 2, 3, 4, 5, 6]).use_chunking_with(4, 2);
         assert_eq!(format_display::<32>(custom).as_str(), "AQID-BA-UG");
+        assert_eq!(display.encoded_len(), expected.len);
+        assert_eq!(short.encoded_len(), 6);
+        assert_eq!(exact.encoded_len(), 8);
+        assert_eq!(custom.encoded_len(), 10);
     }
 
     #[test]
@@ -1341,6 +1750,16 @@ mod tests {
                 actual: 20
             })
         );
+        let len_err = Baid64ParseError::InvalidLen {
+            expected: 32,
+            actual: 20,
+        };
+        let as_parse_err: &dyn Error = &len_err;
+        assert_eq!(
+            format_display::<128>(as_parse_err).as_str(),
+            "invalid decoded payload length 20 bytes (expected 32 bytes, with optional 4-byte \
+             embedded checksum)."
+        );
 
         // Non-canonical trailing bits in final Base64 character must be
         // rejected. 32 bytes = 256 bits -> 43 Base64 chars (258 bits, 2
@@ -1356,6 +1775,204 @@ mod tests {
             TestBaid64::from_baid64_str(non_canonical.as_str()),
             Err(Baid64ParseError::Base64(DecodeError::TrailingBits { offset: 42 }))
         ));
+    }
+
+    #[cfg(feature = "amplify_io")]
+    struct PartialReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+        interrupt_next: bool,
+    }
+
+    #[cfg(feature = "amplify_io")]
+    impl<'a> PartialReader<'a> {
+        const fn new(data: &'a [u8], step: usize) -> Self {
+            Self {
+                data,
+                pos: 0,
+                step,
+                interrupt_next: true,
+            }
+        }
+    }
+
+    #[cfg(feature = "amplify_io")]
+    impl Read for PartialReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(IoError::from_kind(amplify_io::ErrorKind::Interrupted));
+            }
+            self.interrupt_next = true;
+            if buf.is_empty() || self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.step).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[cfg(feature = "amplify_io")]
+    #[derive(Debug, Clone, PartialEq, Eq, From)]
+    struct MaxHriId([u8; 4]);
+
+    #[cfg(feature = "amplify_io")]
+    impl DisplayBaid64<4> for MaxHriId {
+        const HRI: &'static str = "0123456789abcdef";
+        const CHUNKING: bool = false;
+        const PREFIX: bool = true;
+        const EMBED_CHECKSUM: bool = false;
+        const MNEMONIC: bool = true;
+
+        fn to_baid64_payload(&self) -> [u8; 4] { self.0 }
+    }
+
+    #[cfg(feature = "amplify_io")]
+    impl FromBaid64Str<4> for MaxHriId {}
+
+    #[cfg(feature = "amplify_io")]
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn test_streaming_baid64_io() {
+        use amplify_io::{Cursor, repeat};
+
+        // 1) write_baid64 / write_to & from_baid64_reader round-trips across
+        //    TestBaid64, NonZeroId (colon-HRI), MaxHriId (16B HRI), and LargeId
+        //    (128B).
+        let obj = TestBaid64 {
+            payload: core::array::from_fn(|i| u8::try_from(i * 3 + 5).expect("fits u8")),
+        };
+        let fmt_str = format_display::<128>(&obj);
+        let mut enc = Cursor::new([0u8; 128]);
+        let n = obj.write_baid64(&mut enc).expect("write");
+        assert_eq!(n, fmt_str.len);
+        let encoded = &enc.get_ref()[..n];
+        assert_eq!(encoded, fmt_str.as_str().as_bytes());
+
+        let parsed = TestBaid64::from_baid64_reader(&mut PartialReader::new(encoded, 1))
+            .expect("from_baid64_reader");
+        assert_eq!(parsed, obj);
+
+        let nz = NonZeroId([1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut nz_cur = Cursor::new([0u8; 64]);
+        let nz_len = nz.write_baid64(&mut nz_cur).expect("write NonZeroId");
+        assert_eq!(
+            NonZeroId::from_baid64_reader(&mut PartialReader::new(&nz_cur.get_ref()[..nz_len], 1))
+                .expect("parse NonZeroId"),
+            nz
+        );
+
+        let max_hri = MaxHriId([0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut mh_cur = Cursor::new([0u8; 64]);
+        let mh_len = max_hri.write_baid64(&mut mh_cur).expect("write MaxHriId");
+        assert_eq!(
+            MaxHriId::from_baid64_reader(&mut PartialReader::new(&mh_cur.get_ref()[..mh_len], 1))
+                .expect("parse MaxHriId"),
+            max_hri
+        );
+
+        let large = LargeId(core::array::from_fn(|i| u8::try_from(i).expect("fits u8")));
+        let mut l_cur = Cursor::new([0u8; 512]);
+        let l_len = large.write_baid64(&mut l_cur).expect("write LargeId");
+        assert_eq!(l_len, large.display_baid64().encoded_len());
+        assert_eq!(
+            LargeId::from_baid64_reader(&mut PartialReader::new(&l_cur.get_ref()[..l_len], 3))
+                .expect("parse LargeId"),
+            large
+        );
+
+        // 2) Rejections & error parity on streaming parser (including infinite
+        //    stream DoS bound and multi-group mnemonic length enforcement).
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut repeat(b'A')),
+            Err(Baid64IoError::Parse(Baid64ParseError::InputTooLong { .. }))
+        ));
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidLen {
+                expected: 32,
+                actual: 0
+            }))
+        ));
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"wrongHRI:AAAA", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidHri {
+                expected: "testHRI",
+                found_len: 8
+            }))
+        ));
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(
+                b"testHRI:AAAAAAAAAAAAAAAAA:AAAA",
+                1
+            )),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidHri {
+                expected: "testHRI",
+                found_len: 25
+            }))
+        ));
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"testHRI:-AAAA", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidChunking { offset: 8 }))
+        ));
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"testHRI:AAAA-", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidChunking { offset: 12 }))
+        ));
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"testHRI:AA--AA", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidChunking { offset: 11 }))
+        ));
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"testHRI:AAAA#", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidMnemonicLen { len: 0 }))
+        ));
+
+        // Multi-group mnemonic (> 4 bytes) must be rejected with exact byte
+        // length even when the trailing 3-word group matches the valid
+        // checksum.
+        let hash_pos = encoded.iter().position(|&b| b == b'#').expect("has #");
+        let body_part = core::str::from_utf8(&encoded[..hash_pos]).expect("valid ASCII");
+        let valid_mnemo = obj.baid64_mnemonic();
+        let mut eight_byte_mnemo = StackStr::<160>::new();
+        write!(&mut eight_byte_mnemo, "{body_part}#academy-academy-academy--{valid_mnemo}")
+            .expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(
+                eight_byte_mnemo.as_str().as_bytes(),
+                1
+            )),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidMnemonicLen { len: 8 }))
+        );
+
+        let mut five_byte_mnemo = StackStr::<160>::new();
+        write!(&mut five_byte_mnemo, "{body_part}#{valid_mnemo}--academy").expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(
+                five_byte_mnemo.as_str().as_bytes(),
+                1
+            )),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidMnemonicLen { len: 5 }))
+        );
+
+        // Forged mnemonic checksum rejected by from_baid64_reader.
+        let bad_mnemo = WordTriple::encode([0, 0, 0, 0]);
+        let mut forged = StackStr::<128>::new();
+        write!(&mut forged, "{body_part}#{bad_mnemo}").expect("fits");
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(forged.as_str().as_bytes(), 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidChecksum { .. }))
+        ));
+
+        let err_ascii =
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"testHRI:\x1bAAAA", 1))
+                .expect_err("must reject ANSI escape");
+        assert!(matches!(err_ascii, Baid64IoError::Parse(Baid64ParseError::Ascii(_))));
+        let as_io_err: &dyn Error = &err_ascii;
+        assert!(!format_display::<128>(as_io_err).as_str().is_empty());
     }
 
     #[cfg(feature = "alloc")]

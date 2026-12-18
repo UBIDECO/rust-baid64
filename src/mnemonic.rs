@@ -53,8 +53,18 @@
 //! the third position).
 //!
 //! Provides zero-allocation `const` slice primitives ([`encode_slice`],
-//! [`decode_slice`]), a stack-allocated 4-byte [`WordTriple`], and a streaming
-//! zero-allocation [`MnemonicDisplay`] adapter ([`display`]).
+//! [`decode_slice`], [`decoded_len`]), a stack-allocated 4-byte [`WordTriple`],
+//! and a streaming zero-allocation [`MnemonicDisplay`] adapter ([`display`]).
+#![cfg_attr(
+    feature = "amplify_io",
+    doc = "With the `amplify_io` feature enabled, zero-allocation streaming I/O helpers \
+           ([`encode_to`], [`encode_reader`], [`decode_to`], [`decode_reader`]) are available."
+)]
+#![cfg_attr(
+    not(feature = "amplify_io"),
+    doc = "Enabling the `amplify_io` feature adds zero-allocation streaming I/O helpers \
+           (`encode_to`, `encode_reader`, `decode_to`, `decode_reader`)."
+)]
 #![cfg_attr(
     feature = "alloc",
     doc = "With the `alloc` feature enabled, allocating helpers ([`encode`], [`to_string`], \
@@ -92,10 +102,18 @@ use alloc::vec;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use core::error::Error;
 use core::fmt::{self, Debug, Display, Formatter};
 use core::hash::{Hash, Hasher};
 use core::ops::Deref;
+
+use amplify_derive::{Display, Error, From};
+#[cfg(feature = "amplify_io")]
+use amplify_io::traits::{Read, Write};
+#[cfg(feature = "amplify_io")]
+use amplify_io::{ErrorKind, IoError, IoResult};
+
+#[cfg(feature = "amplify_io")]
+use crate::io::read_chunk;
 
 /// Radix used to encode 32-bit groups into three base words (`1626^3 > 2^32`).
 pub const BASE: u32 = 1626;
@@ -486,21 +504,15 @@ static SORTED_WORD_INDICES: [u16; WORDLIST_LEN] = {
 
 /// Error returned when an output slice is too small to hold mnemonic-encoded
 /// text.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
+#[display("output slice is too small for mnemonic encoding")]
 pub struct EncodeSliceError;
 
-impl Display for EncodeSliceError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("output slice is too small for mnemonic encoding")
-    }
-}
-
-impl Error for EncodeSliceError {}
-
 /// Errors occurring during mnemonic decoding.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
+#[display(doc_comments)]
 pub enum DecodeError {
-    /// invalid byte `{byte:#04x}` in mnemonic string at offset `{offset}`.
+    /// invalid byte {byte:#04x} in mnemonic string at offset {offset}.
     InvalidByte {
         /// Zero-based byte offset in the encoded input.
         offset: usize,
@@ -508,26 +520,26 @@ pub enum DecodeError {
         byte: u8,
     },
 
-    /// malformed hyphen separator in mnemonic string at offset `{offset}`.
+    /// malformed hyphen separator in mnemonic string at offset {offset}.
     InvalidSeparator {
         /// Zero-based byte offset of the unexpected or missing hyphen.
         offset: usize,
     },
 
-    /// unrecognized mnemonic word at offset `{offset}`.
+    /// unrecognized mnemonic word at offset {offset}.
     UnrecognizedWord {
         /// Zero-based byte offset where the unrecognized word starts.
         offset: usize,
     },
 
-    /// 24-bit remainder word at offset `{offset}` outside the third position of
+    /// 24-bit remainder word at offset {offset} outside the third position of
     /// a word triple.
     UnexpectedRemainderWord {
         /// Zero-based byte offset of the misplaced 3-letter remainder word.
         offset: usize,
     },
 
-    /// trailing mnemonic word at offset `{offset}` after a 24-bit remainder
+    /// trailing mnemonic word at offset {offset} after a 24-bit remainder
     /// group.
     DataPastRemainder {
         /// Zero-based byte offset of the extra word following a 24-bit
@@ -536,14 +548,14 @@ pub enum DecodeError {
     },
 
     /// non-canonical 32-bit word triple overflowing `u32::MAX` at offset
-    /// `{offset}`.
+    /// {offset}.
     InvalidGroupValue {
         /// Zero-based byte offset of the third word in the overflowing triple.
         offset: usize,
     },
 
-    /// non-canonical trailing remainder value overflowing `{bits}`-bit range at
-    /// offset `{offset}`.
+    /// non-canonical trailing remainder value overflowing {bits}-bit range at
+    /// offset {offset}.
     InvalidRemainderValue {
         /// Bit width of the trailing group (`8`, `16`, or `24`).
         bits: u8,
@@ -552,83 +564,34 @@ pub enum DecodeError {
     },
 }
 
-impl Display for DecodeError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidByte { offset, byte } => {
-                write!(f, "invalid byte {byte:#04x} in mnemonic string at offset {offset}")
-            }
-            Self::InvalidSeparator { offset } => {
-                write!(f, "malformed hyphen separator in mnemonic string at offset {offset}")
-            }
-            Self::UnrecognizedWord { offset } => {
-                write!(f, "unrecognized mnemonic word at offset {offset}")
-            }
-            Self::UnexpectedRemainderWord { offset } => {
-                write!(
-                    f,
-                    "24-bit remainder word at offset {offset} outside the third position of a \
-                     word triple"
-                )
-            }
-            Self::DataPastRemainder { offset } => {
-                write!(
-                    f,
-                    "trailing mnemonic word at offset {offset} after a 24-bit remainder group"
-                )
-            }
-            Self::InvalidGroupValue { offset } => {
-                write!(
-                    f,
-                    "non-canonical 32-bit word triple overflowing `u32::MAX` at offset {offset}"
-                )
-            }
-            Self::InvalidRemainderValue { bits, offset } => {
-                write!(
-                    f,
-                    "non-canonical trailing remainder value overflowing {bits}-bit range at \
-                     offset {offset}"
-                )
-            }
-        }
-    }
-}
-
-impl Error for DecodeError {}
-
 /// Errors occurring when decoding a mnemonic string into a caller-provided
 /// slice.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error, From)]
+#[display(doc_comments)]
 pub enum DecodeSliceError {
     /// invalid mnemonic input.
+    #[from]
+    #[display(inner)]
     Decode(DecodeError),
 
     /// output slice is too small for decoded mnemonic data.
     OutputSliceTooSmall,
 }
 
-impl Display for DecodeSliceError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Decode(err) => Display::fmt(err, f),
-            Self::OutputSliceTooSmall => {
-                f.write_str("output slice is too small for decoded mnemonic data")
-            }
-        }
-    }
-}
+/// Errors occurring during streaming mnemonic decoding over `amplify_io`
+/// streams.
+#[cfg(feature = "amplify_io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Display, Error, From)]
+#[display(inner)]
+pub enum DecodeIoError {
+    /// Invalid mnemonic input data.
+    #[from]
+    Decode(DecodeError),
 
-impl Error for DecodeSliceError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Decode(err) => Some(err),
-            Self::OutputSliceTooSmall => None,
-        }
-    }
-}
-
-impl From<DecodeError> for DecodeSliceError {
-    fn from(err: DecodeError) -> Self { Self::Decode(err) }
+    /// Stream I/O error.
+    #[from]
+    Io(IoError),
 }
 
 #[inline]
@@ -1070,6 +1033,419 @@ pub fn decode(input: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
     let written = decode_core(bytes, Some(&mut buf))?;
     buf.truncate(written);
     Ok(buf)
+}
+
+#[cfg(feature = "amplify_io")]
+fn write_group<W: Write>(group: &[u8], wrote_any: &mut bool, writer: &mut W) -> IoResult<usize> {
+    let mut n = 0usize;
+    if *wrote_any {
+        writer.write_all(b"--")?;
+        n += 2;
+    }
+    let (count, words) = encode_chunk(group);
+    for (w_idx, word) in words[..count].iter().enumerate() {
+        if w_idx > 0 {
+            writer.write_all(b"-")?;
+            n += 1;
+        }
+        writer.write_all(word.as_bytes())?;
+        n += word.len();
+    }
+    *wrote_any = true;
+    Ok(n)
+}
+
+#[cfg(feature = "amplify_io")]
+struct StreamEncoder {
+    buf: [u8; 4],
+    fill: usize,
+    wrote_any: bool,
+    written: usize,
+}
+
+#[cfg(feature = "amplify_io")]
+impl StreamEncoder {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; 4],
+            fill: 0,
+            wrote_any: false,
+            written: 0,
+        }
+    }
+
+    fn feed<W: Write>(&mut self, mut chunk: &[u8], writer: &mut W) -> IoResult<()> {
+        while !chunk.is_empty() {
+            let take = chunk.len().min(4 - self.fill);
+            self.buf[self.fill..self.fill + take].copy_from_slice(&chunk[..take]);
+            self.fill += take;
+            chunk = &chunk[take..];
+
+            if self.fill == 4 {
+                let n = write_group(&self.buf, &mut self.wrote_any, writer)?;
+                self.written = self
+                    .written
+                    .checked_add(n)
+                    .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
+                self.fill = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish<W: Write>(mut self, writer: &mut W) -> IoResult<usize> {
+        if self.fill > 0 {
+            let n = write_group(&self.buf[..self.fill], &mut self.wrote_any, writer)?;
+            self.written = self
+                .written
+                .checked_add(n)
+                .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
+        }
+        Ok(self.written)
+    }
+}
+
+#[cfg(feature = "amplify_io")]
+pub(crate) struct StreamDecoder {
+    word_buf: [u8; MAX_WORD_LEN],
+    word_len: usize,
+    word_too_long: bool,
+    word_offset: usize,
+    last_word_offset: usize,
+    word_num: usize,
+    acc: u32,
+    state: u8,
+    in_sep: bool,
+    sep_start: usize,
+    sep_count: usize,
+    pos: usize,
+    out_pos: usize,
+}
+
+#[cfg(feature = "amplify_io")]
+impl StreamDecoder {
+    pub(crate) const fn new() -> Self {
+        Self {
+            word_buf: [0u8; MAX_WORD_LEN],
+            word_len: 0,
+            word_too_long: false,
+            word_offset: 0,
+            last_word_offset: 0,
+            word_num: 0,
+            acc: 0,
+            state: 0,
+            in_sep: false,
+            sep_start: 0,
+            sep_count: 0,
+            pos: 0,
+            out_pos: 0,
+        }
+    }
+
+    fn flush_word<E: From<DecodeError>>(
+        &mut self,
+        emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.word_too_long {
+            return Err(DecodeError::UnrecognizedWord {
+                offset: self.word_offset,
+            }
+            .into());
+        }
+        let Some(idx) = word_index_bytes(&self.word_buf[..self.word_len]) else {
+            return Err(DecodeError::UnrecognizedWord {
+                offset: self.word_offset,
+            }
+            .into());
+        };
+        let index = idx as u32;
+
+        if self.state == 3 {
+            return Err(DecodeError::DataPastRemainder {
+                offset: self.word_offset,
+            }
+            .into());
+        }
+        if index >= BASE && self.state != 2 {
+            return Err(DecodeError::UnexpectedRemainderWord {
+                offset: self.word_offset,
+            }
+            .into());
+        }
+
+        match self.state {
+            0 => {
+                self.acc = index;
+                self.state = 1;
+            }
+            1 => {
+                self.acc += index * BASE;
+                self.state = 2;
+            }
+            2 if index >= BASE => {
+                let val = self.acc + (index - BASE) * BASE_SQ;
+                if val > 0x00FF_FFFF {
+                    return Err(DecodeError::InvalidRemainderValue {
+                        bits: 24,
+                        offset: self.word_offset,
+                    }
+                    .into());
+                }
+                self.acc = val;
+                self.state = 3;
+            }
+            2 => {
+                let Some(hi) = index.checked_mul(BASE_SQ) else {
+                    return Err(DecodeError::InvalidGroupValue {
+                        offset: self.word_offset,
+                    }
+                    .into());
+                };
+                let Some(val) = self.acc.checked_add(hi) else {
+                    return Err(DecodeError::InvalidGroupValue {
+                        offset: self.word_offset,
+                    }
+                    .into());
+                };
+                let bytes = val.to_le_bytes();
+                emit(&bytes)?;
+                self.out_pos += 4;
+                self.acc = 0;
+                self.state = 0;
+            }
+            _ => unreachable!(),
+        }
+
+        self.last_word_offset = self.word_offset;
+        self.word_num += 1;
+        Ok(())
+    }
+
+    pub(crate) fn feed_with<E: From<DecodeError>>(
+        &mut self,
+        chunk: &[u8],
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for &b in chunk {
+            if self.pos == 0 {
+                if b == b'-' {
+                    return Err(DecodeError::InvalidSeparator { offset: 0 }.into());
+                }
+                if !b.is_ascii_lowercase() {
+                    return Err(DecodeError::InvalidByte { offset: 0, byte: b }.into());
+                }
+                self.word_offset = 0;
+                self.word_buf[0] = b;
+                self.word_len = 1;
+                self.word_too_long = false;
+            } else if self.in_sep {
+                let expected_hyphens = if self.word_num.is_multiple_of(3) {
+                    2
+                } else {
+                    1
+                };
+                if b == b'-' {
+                    self.sep_count += 1;
+                    if self.sep_count > expected_hyphens {
+                        return Err(DecodeError::InvalidSeparator {
+                            offset: self.sep_start + expected_hyphens,
+                        }
+                        .into());
+                    }
+                } else if b.is_ascii_lowercase() {
+                    if self.sep_count < expected_hyphens {
+                        return Err(DecodeError::InvalidSeparator {
+                            offset: self.sep_start,
+                        }
+                        .into());
+                    }
+                    self.in_sep = false;
+                    self.word_offset = self.pos;
+                    self.word_buf[0] = b;
+                    self.word_len = 1;
+                    self.word_too_long = false;
+                } else {
+                    return Err(DecodeError::InvalidByte {
+                        offset: self.pos,
+                        byte: b,
+                    }
+                    .into());
+                }
+            } else if b.is_ascii_lowercase() {
+                if self.word_len < MAX_WORD_LEN {
+                    self.word_buf[self.word_len] = b;
+                    self.word_len += 1;
+                } else {
+                    self.word_too_long = true;
+                }
+            } else if b == b'-' {
+                self.flush_word(&mut emit)?;
+                self.in_sep = true;
+                self.sep_start = self.pos;
+                self.sep_count = 1;
+            } else {
+                return Err(DecodeError::InvalidByte {
+                    offset: self.pos,
+                    byte: b,
+                }
+                .into());
+            }
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_with<E: From<DecodeError>>(
+        mut self,
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        if self.pos == 0 {
+            return Ok(0);
+        }
+        if self.in_sep {
+            return Err(DecodeError::InvalidSeparator {
+                offset: self.sep_start,
+            }
+            .into());
+        }
+        self.flush_word(&mut emit)?;
+
+        match self.state {
+            0 => {}
+            1 => {
+                if self.acc > 0xFF {
+                    return Err(DecodeError::InvalidRemainderValue {
+                        bits: 8,
+                        offset: self.last_word_offset,
+                    }
+                    .into());
+                }
+                emit(&[self.acc as u8])?;
+                self.out_pos += 1;
+            }
+            2 => {
+                if self.acc > 0xFFFF {
+                    return Err(DecodeError::InvalidRemainderValue {
+                        bits: 16,
+                        offset: self.last_word_offset,
+                    }
+                    .into());
+                }
+                let [b0, b1, ..] = self.acc.to_le_bytes();
+                emit(&[b0, b1])?;
+                self.out_pos += 2;
+            }
+            3 => {
+                let [b0, b1, b2, _] = self.acc.to_le_bytes();
+                emit(&[b0, b1, b2])?;
+                self.out_pos += 3;
+            }
+            _ => unreachable!(),
+        }
+
+        Ok(self.out_pos)
+    }
+}
+
+/// Streams mnemonic-encoded ASCII words for `input` directly into `writer`
+/// without heap allocation, returning the number of ASCII bytes written.
+///
+/// # Errors
+///
+/// Returns an [`IoError`] if `writer` fails or if the encoded length overflows
+/// `usize`.
+#[cfg(feature = "amplify_io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+pub fn encode_to<W: Write>(input: &[u8], writer: &mut W) -> IoResult<usize> {
+    if encoded_len(input).is_none() {
+        return Err(IoError::from_kind(ErrorKind::InvalidInput));
+    }
+    let mut wrote_any = false;
+    let mut written = 0usize;
+    for chunk in input.chunks(4) {
+        written += write_group(chunk, &mut wrote_any, writer)?;
+    }
+    Ok(written)
+}
+
+/// Streams raw bytes from `reader`, encodes them as mnemonic words with a
+/// 4-byte stack buffer, and writes ASCII output to `writer`, returning the
+/// number of encoded bytes written.
+///
+/// # Errors
+///
+/// Propagates any [`IoError`] returned by `reader` or `writer`.
+#[cfg(feature = "amplify_io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+pub fn encode_reader<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> IoResult<usize> {
+    let mut encoder = StreamEncoder::new();
+    let mut chunk = [0u8; 64];
+    loop {
+        let n = read_chunk(reader, &mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        encoder.feed(&chunk[..n], writer)?;
+    }
+    encoder.finish(writer)
+}
+
+/// Validates canonical mnemonic `input` and streams decoded bytes directly into
+/// `writer` without heap allocation, returning the number of decoded bytes
+/// written.
+///
+/// Syntax and canonical group values are verified across `input` before writing
+/// any bytes to `writer`.
+///
+/// # Errors
+///
+/// Returns [`DecodeIoError::Decode`] if `input` is invalid mnemonic text, or
+/// [`DecodeIoError::Io`] if writing to `writer` fails.
+#[cfg(feature = "amplify_io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+pub fn decode_to<W: Write>(input: &[u8], writer: &mut W) -> Result<usize, DecodeIoError> {
+    let _ = decoded_len(input)?;
+    let mut decoder = StreamDecoder::new();
+    decoder.feed_with(input, |bytes| {
+        writer.write_all(bytes)?;
+        Ok::<_, DecodeIoError>(())
+    })?;
+    decoder.finish_with(|bytes| {
+        writer.write_all(bytes)?;
+        Ok::<_, DecodeIoError>(())
+    })
+}
+
+/// Streams canonical mnemonic text from `reader`, decodes words on a fixed
+/// 7-byte word buffer, and writes decoded bytes to `writer`, returning the
+/// number of decoded bytes written.
+///
+/// # Errors
+///
+/// Returns [`DecodeIoError::Decode`] if the mnemonic stream is malformed, or
+/// [`DecodeIoError::Io`] if reading or writing fails.
+#[cfg(feature = "amplify_io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+pub fn decode_reader<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<usize, DecodeIoError> {
+    let mut decoder = StreamDecoder::new();
+    let mut chunk = [0u8; 64];
+    loop {
+        let n = read_chunk(reader, &mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        decoder.feed_with(&chunk[..n], |bytes| {
+            writer.write_all(bytes)?;
+            Ok::<_, DecodeIoError>(())
+        })?;
+    }
+    decoder.finish_with(|bytes| {
+        writer.write_all(bytes)?;
+        Ok::<_, DecodeIoError>(())
+    })
 }
 
 /// Stack-allocated, zero-allocation three-word mnemonic for a 4-byte (`u32`)
@@ -1538,6 +1914,11 @@ mod tests {
         // Slice bounds checks & output immutability on error
         let mut tiny_enc = [0u8; 5];
         assert_eq!(encode_slice(&[0], &mut tiny_enc), Err(EncodeSliceError));
+        assert_eq!(
+            format_display::<64>(&EncodeSliceError).as_str(),
+            "output slice is too small for mnemonic encoding"
+        );
+        let _: &dyn core::error::Error = &EncodeSliceError;
 
         let mut tiny_dec = [0xAAu8; 3];
         assert_eq!(
@@ -1554,6 +1935,125 @@ mod tests {
             }))
         );
         assert_eq!(tiny_dec, [0xAAu8; 3], "output slice untouched on decode error");
+    }
+
+    #[cfg(feature = "amplify_io")]
+    struct PartialReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+        interrupt_next: bool,
+    }
+
+    #[cfg(feature = "amplify_io")]
+    impl<'a> PartialReader<'a> {
+        const fn new(data: &'a [u8], step: usize) -> Self {
+            Self {
+                data,
+                pos: 0,
+                step,
+                interrupt_next: true,
+            }
+        }
+    }
+
+    #[cfg(feature = "amplify_io")]
+    impl Read for PartialReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(IoError::from_kind(ErrorKind::Interrupted));
+            }
+            self.interrupt_next = true;
+            if buf.is_empty() || self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.step).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[cfg(feature = "amplify_io")]
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn streaming_io() {
+        use amplify_io::Cursor;
+
+        let mut raw_buf = [0u8; 140];
+        let mut expected_enc = [0u8; 1024];
+
+        for len in [0usize, 1, 2, 3, 4, 5, 8, 63, 64, 65, 140] {
+            for (i, slot) in raw_buf[..len].iter_mut().enumerate() {
+                *slot = u8::try_from((i * 53 + 19) & 0xFF).expect("masked to u8");
+            }
+            let raw = &raw_buf[..len];
+            let expected = encode_slice(raw, &mut expected_enc).expect("fits");
+
+            let mut enc_cur = Cursor::new([0u8; 1024]);
+            let wn = encode_to(raw, &mut enc_cur).expect("encode_to");
+            assert_eq!(wn, expected.len());
+            assert_eq!(&enc_cur.get_ref()[..wn], expected.as_bytes());
+
+            let mut dec_cur = Cursor::new([0u8; 140]);
+            let dn = decode_to(expected.as_bytes(), &mut dec_cur).expect("decode_to");
+            assert_eq!(dn, raw.len());
+            assert_eq!(&dec_cur.get_ref()[..dn], raw);
+
+            let mut r_raw = PartialReader::new(raw, 1);
+            let mut enc_cur2 = Cursor::new([0u8; 1024]);
+            let wn2 = encode_reader(&mut r_raw, &mut enc_cur2).expect("encode_reader");
+            assert_eq!(wn2, expected.len());
+            assert_eq!(&enc_cur2.get_ref()[..wn2], expected.as_bytes());
+
+            let mut r_enc = PartialReader::new(expected.as_bytes(), 1);
+            let mut dec_cur2 = Cursor::new([0u8; 140]);
+            let dn2 = decode_reader(&mut r_enc, &mut dec_cur2).expect("decode_reader");
+            assert_eq!(dn2, raw.len());
+            assert_eq!(&dec_cur2.get_ref()[..dn2], raw);
+        }
+
+        // decode_to validates full mnemonic input before writing to writer.
+        let mut untouched = Cursor::new([0xAAu8; 16]);
+        assert_eq!(
+            decode_to(b"digital-apollo-aroma--notaword", &mut untouched),
+            Err(DecodeIoError::Decode(DecodeError::UnrecognizedWord { offset: 22 }))
+        );
+        assert_eq!(untouched.position(), 0);
+        assert_eq!(*untouched.get_ref(), [0xAAu8; 16]);
+
+        // Streaming DecodeError parity across all error variants.
+        for bad in [
+            "-academy".as_bytes(),
+            b"academy-",
+            b"academy--acrobat",
+            b"digital-apollo-aroma-rival-artist-rebel",
+            b"digital-apollo-aroma---rival-artist-rebel",
+            b"notaword",
+            b"abcdefgh",
+            b"abcdefgh!",
+            b"fax-quiet-consul",
+            b"consul-quiet-fax--academy",
+            b"zoom-zoom-yes",
+            b"academy:acrobat",
+            b"academy acrobat",
+        ] {
+            let mut slice_out = [0u8; 32];
+            let expected_err = match decode_slice(bad, &mut slice_out) {
+                Err(DecodeSliceError::Decode(err)) => err,
+                other => panic!("expected DecodeError for {bad:?}, got {other:?}"),
+            };
+            let mut stream_out = Cursor::new([0u8; 32]);
+            let got = decode_reader(&mut PartialReader::new(bad, 1), &mut stream_out)
+                .expect_err("stream must reject");
+            assert_eq!(got, DecodeIoError::Decode(expected_err), "input: {bad:?}");
+            let as_err: &dyn core::error::Error = &got;
+            assert_eq!(
+                format_display::<128>(as_err).as_str(),
+                format_display::<128>(&expected_err).as_str()
+            );
+        }
     }
 
     #[cfg(feature = "alloc")]

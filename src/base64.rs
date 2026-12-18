@@ -24,7 +24,19 @@
 //!
 //! Provides compile-time validated [`Alphabet`]s, configurable [`Padding`]
 //! modes, and zero-allocation slice primitives ([`Engine::encode_slice`],
-//! [`Engine::decode_slice`], [`Engine::display`]).
+//! [`Engine::decode_slice`], [`Engine::decoded_len`], [`Engine::display`]).
+#![cfg_attr(
+    feature = "amplify_io",
+    doc = "With the `amplify_io` feature enabled, zero-allocation streaming I/O helpers \
+           ([`Engine::encode_to`], [`Engine::encode_reader`], [`Engine::decode_to`], \
+           [`Engine::decode_reader`]) are available."
+)]
+#![cfg_attr(
+    not(feature = "amplify_io"),
+    doc = "Enabling the `amplify_io` feature adds zero-allocation streaming I/O helpers \
+           (`Engine::encode_to`, `Engine::encode_reader`, `Engine::decode_to`, \
+           `Engine::decode_reader`)."
+)]
 #![cfg_attr(
     feature = "alloc",
     doc = "With the `alloc` feature enabled, allocating helpers ([`encode`], [`decode`], \
@@ -73,8 +85,16 @@ use alloc::string::String;
 use alloc::vec;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-use core::error::Error;
 use core::fmt::{self, Display, Formatter};
+
+use amplify_derive::{Display, Error, From};
+#[cfg(feature = "amplify_io")]
+use amplify_io::traits::{Read, Write};
+#[cfg(feature = "amplify_io")]
+use amplify_io::{ErrorKind, IoError, IoResult};
+
+#[cfg(feature = "amplify_io")]
+use crate::io::read_chunk;
 
 /// Standard RFC 4648 §4 64-character Base64 alphabet (`A-Za-z0-9+/`).
 pub const STANDARD_ALPHABET: &str =
@@ -91,37 +111,21 @@ pub const PAD_BYTE: u8 = b'=';
 const INVALID: u8 = 0xFF;
 
 /// Errors occurring when constructing a custom Base64 [`Alphabet`].
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
+#[display(doc_comments)]
 pub enum AlphabetError {
-    /// alphabet must be 64 bytes long, but got `{0}`.
+    /// alphabet must be 64 bytes long, but got {0}.
     InvalidLength(usize),
 
-    /// byte `{0:#04x}` is not a printable non-whitespace ASCII character.
+    /// byte {0:#04x} is not a printable non-whitespace ASCII character.
     NonGraphicAscii(u8),
 
     /// padding character `=` cannot be part of a Base64 alphabet.
     ReservedPaddingByte,
 
-    /// duplicate byte `{0:#04x}` in Base64 alphabet.
+    /// duplicate byte {0:#04x} in Base64 alphabet.
     DuplicateByte(u8),
 }
-
-impl Display for AlphabetError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidLength(len) => write!(f, "alphabet must be 64 bytes long, but got {len}"),
-            Self::NonGraphicAscii(b) => {
-                write!(f, "byte {b:#04x} is not a printable non-whitespace ASCII character")
-            }
-            Self::ReservedPaddingByte => {
-                f.write_str("padding character `=` cannot be part of a Base64 alphabet")
-            }
-            Self::DuplicateByte(b) => write!(f, "duplicate byte {b:#04x} in Base64 alphabet"),
-        }
-    }
-}
-
-impl Error for AlphabetError {}
 
 /// Validated 64-character ASCII lookup tables for Base64 encoding and decoding.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -223,21 +227,15 @@ pub enum Padding {
 
 /// Error returned when an output slice is too small to hold Base64-encoded
 /// bytes.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
+#[display("output slice is too small for Base64 encoding")]
 pub struct EncodeSliceError;
 
-impl Display for EncodeSliceError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("output slice is too small for Base64 encoding")
-    }
-}
-
-impl Error for EncodeSliceError {}
-
 /// Errors occurring during Base64 decoding.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error)]
+#[display(doc_comments)]
 pub enum DecodeError {
-    /// invalid Base64 byte `{byte:#04x}` at offset `{offset}`.
+    /// invalid Base64 byte {byte:#04x} at offset {offset}.
     InvalidByte {
         /// Zero-based byte offset in the encoded input.
         offset: usize,
@@ -245,72 +243,60 @@ pub enum DecodeError {
         byte: u8,
     },
 
-    /// invalid Base64 input length `{0}`.
+    /// invalid Base64 input length {0}.
     InvalidLength(usize),
 
     /// invalid Base64 padding.
     InvalidPadding,
 
     /// non-canonical trailing bits in final Base64 character at offset
-    /// `{offset}`.
+    /// {offset}.
     TrailingBits {
         /// Zero-based byte offset of the non-canonical final character.
         offset: usize,
     },
 }
 
-impl Display for DecodeError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidByte { offset, byte } => {
-                write!(f, "invalid Base64 byte {byte:#04x} at offset {offset}")
-            }
-            Self::InvalidLength(len) => write!(f, "invalid Base64 input length {len}"),
-            Self::InvalidPadding => f.write_str("invalid Base64 padding"),
-            Self::TrailingBits { offset } => {
-                write!(
-                    f,
-                    "non-canonical trailing bits in final Base64 character at offset {offset}"
-                )
-            }
-        }
-    }
-}
-
-impl Error for DecodeError {}
-
 /// Errors occurring when decoding Base64 into a caller-provided slice.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Display, Error, From)]
+#[display(doc_comments)]
 pub enum DecodeSliceError {
     /// invalid Base64 input.
+    #[from]
+    #[display(inner)]
     Decode(DecodeError),
 
     /// output slice is too small for decoded Base64 data.
     OutputSliceTooSmall,
 }
 
-impl Display for DecodeSliceError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Decode(err) => Display::fmt(err, f),
-            Self::OutputSliceTooSmall => {
-                f.write_str("output slice is too small for decoded Base64 data")
-            }
-        }
-    }
+/// Errors occurring during streaming Base64 decoding over `amplify_io` streams.
+#[cfg(feature = "amplify_io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Display, Error, From)]
+#[display(inner)]
+pub enum DecodeIoError {
+    /// Invalid Base64 input data.
+    #[from]
+    Decode(DecodeError),
+
+    /// Stream I/O error.
+    #[from]
+    Io(IoError),
 }
 
-impl Error for DecodeSliceError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Decode(err) => Some(err),
-            Self::OutputSliceTooSmall => None,
-        }
+#[cfg(feature = "amplify_io")]
+const fn adjust_decode_error(err: DecodeError, offset_base: usize) -> DecodeError {
+    match err {
+        DecodeError::InvalidByte { offset, byte } => DecodeError::InvalidByte {
+            offset: offset_base + offset,
+            byte,
+        },
+        DecodeError::TrailingBits { offset } => DecodeError::TrailingBits {
+            offset: offset_base + offset,
+        },
+        other => other,
     }
-}
-
-impl From<DecodeError> for DecodeSliceError {
-    fn from(err: DecodeError) -> Self { Self::Decode(err) }
 }
 
 /// Configurable, zero-state RFC 4648 Base64 codec engine.
@@ -469,22 +455,14 @@ impl Engine {
         }
     }
 
-    /// Decodes Base64 `input` into `output`, returning the written byte
-    /// subslice.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeSliceError::Decode`] if `input` is malformed or
-    /// non-canonical, or [`DecodeSliceError::OutputSliceTooSmall`] if `input`
-    /// is valid Base64 whose decoded representation exceeds `output.len()`.
-    pub const fn decode_slice<'o>(
+    const fn decode_core(
         &self,
         input: &[u8],
-        output: &'o mut [u8],
-    ) -> Result<&'o [u8], DecodeSliceError> {
+        mut output: Option<&mut [u8]>,
+    ) -> Result<usize, DecodeSliceError> {
         let len = input.len();
         if len == 0 {
-            return Ok(output.split_at(0).0);
+            return Ok(0);
         }
 
         if (matches!(self.padding, Padding::Padded) && !len.is_multiple_of(4)) || len % 4 == 1 {
@@ -504,7 +482,10 @@ impl Engine {
 
         let tail_chars = tail_len - pad_len;
         let out_len = (last / 4) * 3 + (tail_chars - 1);
-        let fits = output.len() >= out_len;
+        let fits = match &output {
+            Some(buf) => buf.len() >= out_len,
+            None => true,
+        };
 
         macro_rules! sym {
             ($idx:expr) => {
@@ -519,10 +500,10 @@ impl Engine {
         let mut o = 0;
         while i < last {
             let [b0, b1, b2] = pack4(sym!(i), sym!(i + 1), sym!(i + 2), sym!(i + 3));
-            if fits {
-                output[o] = b0;
-                output[o + 1] = b1;
-                output[o + 2] = b2;
+            if fits && let Some(ref mut buf) = output {
+                buf[o] = b0;
+                buf[o + 1] = b1;
+                buf[o + 2] = b2;
                 o += 3;
             }
             i += 4;
@@ -535,8 +516,8 @@ impl Engine {
                     offset: last + 1,
                 }));
             }
-            if fits {
-                output[o] = (s0 << 2) | (s1 >> 4);
+            if fits && let Some(ref mut buf) = output {
+                buf[o] = (s0 << 2) | (s1 >> 4);
             }
         } else if tail_chars == 3 {
             let s2 = sym!(last + 2);
@@ -545,16 +526,16 @@ impl Engine {
                     offset: last + 2,
                 }));
             }
-            if fits {
-                output[o] = (s0 << 2) | (s1 >> 4);
-                output[o + 1] = (s1 << 4) | (s2 >> 2);
+            if fits && let Some(ref mut buf) = output {
+                buf[o] = (s0 << 2) | (s1 >> 4);
+                buf[o + 1] = (s1 << 4) | (s2 >> 2);
             }
         } else {
             let [b0, b1, b2] = pack4(s0, s1, sym!(last + 2), sym!(last + 3));
-            if fits {
-                output[o] = b0;
-                output[o + 1] = b1;
-                output[o + 2] = b2;
+            if fits && let Some(ref mut buf) = output {
+                buf[o] = b0;
+                buf[o + 1] = b1;
+                buf[o + 2] = b2;
             }
         }
 
@@ -562,7 +543,143 @@ impl Engine {
             return Err(DecodeSliceError::OutputSliceTooSmall);
         }
 
-        Ok(output.split_at(out_len).0)
+        Ok(out_len)
+    }
+
+    /// Validates `input` as canonical Base64 and returns its exact decoded byte
+    /// length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] if `input` contains invalid characters, invalid
+    /// length or padding, or non-canonical trailing bits.
+    pub const fn decoded_len(&self, input: &[u8]) -> Result<usize, DecodeError> {
+        match self.decode_core(input, None) {
+            Ok(len) => Ok(len),
+            Err(DecodeSliceError::Decode(err)) => Err(err),
+            Err(DecodeSliceError::OutputSliceTooSmall) => unreachable!(),
+        }
+    }
+
+    /// Decodes Base64 `input` into `output`, returning the written byte
+    /// subslice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeSliceError::Decode`] if `input` is malformed or
+    /// non-canonical, or [`DecodeSliceError::OutputSliceTooSmall`] if `input`
+    /// is valid Base64 whose decoded representation exceeds `output.len()`.
+    pub const fn decode_slice<'o>(
+        &self,
+        input: &[u8],
+        output: &'o mut [u8],
+    ) -> Result<&'o [u8], DecodeSliceError> {
+        match self.decode_core(input, Some(output)) {
+            Ok(out_len) => Ok(output.split_at(out_len).0),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Streams Base64-encoded bytes for `input` directly into `writer` without
+    /// heap allocation, returning the number of ASCII bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`IoError`] if `writer` fails or if the encoded length
+    /// overflows `usize`.
+    #[cfg(feature = "amplify_io")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+    pub fn encode_to<W: Write>(&self, input: &[u8], writer: &mut W) -> IoResult<usize> {
+        if self.encoded_len(input.len()).is_none() {
+            return Err(IoError::from_kind(ErrorKind::InvalidInput));
+        }
+        let mut buf = [0u8; 128];
+        let mut written = 0usize;
+        for chunk in input.chunks(96) {
+            let s = self
+                .encode_slice(chunk, &mut buf)
+                .expect("96 bytes always fit in 128 Base64 characters");
+            writer.write_all(s.as_bytes())?;
+            written += s.len();
+        }
+        Ok(written)
+    }
+
+    /// Streams raw bytes from `reader`, Base64-encodes them on a fixed stack
+    /// buffer, and writes the ASCII output to `writer`, returning the number of
+    /// encoded bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`IoError`] returned by `reader` or `writer`.
+    #[cfg(feature = "amplify_io")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+    pub fn encode_reader<R: Read, W: Write>(
+        &self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> IoResult<usize> {
+        let mut encoder = StreamEncoder::new(*self);
+        let mut chunk = [0u8; 96];
+        loop {
+            let n = read_chunk(reader, &mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            encoder.feed(&chunk[..n], writer)?;
+        }
+        encoder.finish(writer)
+    }
+
+    /// Validates Base64 `input` and streams the decoded bytes directly into
+    /// `writer` using a fixed stack buffer, returning the number of decoded
+    /// bytes written.
+    ///
+    /// Syntax and canonical trailing bits are verified across `input` before
+    /// writing any bytes to `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeIoError::Decode`] if `input` is invalid Base64, or
+    /// [`DecodeIoError::Io`] if writing to `writer` fails.
+    #[cfg(feature = "amplify_io")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+    pub fn decode_to<W: Write>(
+        &self,
+        input: &[u8],
+        writer: &mut W,
+    ) -> Result<usize, DecodeIoError> {
+        let _ = self.decoded_len(input)?;
+        let mut decoder = StreamDecoder::new(*self);
+        decoder.feed(input, writer)?;
+        decoder.finish(writer)
+    }
+
+    /// Streams Base64-encoded bytes from `reader`, decodes them on a fixed
+    /// stack buffer, and writes raw bytes to `writer`, returning the number of
+    /// decoded bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeIoError::Decode`] if the Base64 stream is malformed, or
+    /// [`DecodeIoError::Io`] if reading or writing fails.
+    #[cfg(feature = "amplify_io")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
+    pub fn decode_reader<R: Read, W: Write>(
+        &self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Result<usize, DecodeIoError> {
+        let mut decoder = StreamDecoder::new(*self);
+        let mut chunk = [0u8; 128];
+        loop {
+            let n = read_chunk(reader, &mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            decoder.feed(&chunk[..n], writer)?;
+        }
+        decoder.finish(writer)
     }
 
     /// Decodes Base64 `input` into a newly allocated [`Vec<u8>`].
@@ -585,6 +702,147 @@ impl Engine {
         };
         buf.truncate(written);
         Ok(buf)
+    }
+}
+
+#[cfg(feature = "amplify_io")]
+struct StreamEncoder {
+    engine: Engine,
+    in_buf: [u8; 96],
+    fill: usize,
+    written: usize,
+}
+
+#[cfg(feature = "amplify_io")]
+impl StreamEncoder {
+    const fn new(engine: Engine) -> Self {
+        Self {
+            engine,
+            in_buf: [0u8; 96],
+            fill: 0,
+            written: 0,
+        }
+    }
+
+    fn feed<W: Write>(&mut self, mut chunk: &[u8], writer: &mut W) -> IoResult<()> {
+        let mut out_buf = [0u8; 128];
+        while !chunk.is_empty() {
+            let take = chunk.len().min(self.in_buf.len() - self.fill);
+            self.in_buf[self.fill..self.fill + take].copy_from_slice(&chunk[..take]);
+            self.fill += take;
+            chunk = &chunk[take..];
+
+            if self.fill == self.in_buf.len() {
+                let s = self
+                    .engine
+                    .encode_slice(&self.in_buf, &mut out_buf)
+                    .expect("96 bytes always fit in 128 Base64 characters");
+                writer.write_all(s.as_bytes())?;
+                self.written = self
+                    .written
+                    .checked_add(s.len())
+                    .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
+                self.fill = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish<W: Write>(self, writer: &mut W) -> IoResult<usize> {
+        if self.fill > 0 {
+            let mut out_buf = [0u8; 128];
+            let s = self
+                .engine
+                .encode_slice(&self.in_buf[..self.fill], &mut out_buf)
+                .expect("<= 96 bytes always fit in 128 Base64 characters");
+            writer.write_all(s.as_bytes())?;
+            return self
+                .written
+                .checked_add(s.len())
+                .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput));
+        }
+        Ok(self.written)
+    }
+}
+
+#[cfg(feature = "amplify_io")]
+struct StreamDecoder {
+    engine: Engine,
+    interior: Engine,
+    buf: [u8; 132],
+    fill: usize,
+    total_in: usize,
+    total_out: usize,
+}
+
+#[cfg(feature = "amplify_io")]
+impl StreamDecoder {
+    const fn new(engine: Engine) -> Self {
+        Self {
+            engine,
+            interior: Engine::new(engine.alphabet, Padding::Unpadded),
+            buf: [0u8; 132],
+            fill: 0,
+            total_in: 0,
+            total_out: 0,
+        }
+    }
+
+    fn feed<W: Write>(&mut self, mut chunk: &[u8], writer: &mut W) -> Result<(), DecodeIoError> {
+        let mut out_buf = [0u8; 96];
+        while !chunk.is_empty() {
+            let take = chunk.len().min(self.buf.len() - self.fill);
+            self.buf[self.fill..self.fill + take].copy_from_slice(&chunk[..take]);
+            self.fill += take;
+            chunk = &chunk[take..];
+
+            if self.fill > 4 {
+                let ready = ((self.fill - 1) / 4) * 4;
+                let decoded = match self.interior.decode_slice(&self.buf[..ready], &mut out_buf) {
+                    Ok(slice) => slice,
+                    Err(DecodeSliceError::Decode(err)) => {
+                        return Err(adjust_decode_error(err, self.total_in).into());
+                    }
+                    Err(DecodeSliceError::OutputSliceTooSmall) => {
+                        unreachable!("128 Base64 chars always decode to 96 bytes")
+                    }
+                };
+                writer.write_all(decoded)?;
+                self.total_out += decoded.len();
+                self.buf.copy_within(ready..self.fill, 0);
+                self.fill -= ready;
+                self.total_in += ready;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish<W: Write>(self, writer: &mut W) -> Result<usize, DecodeIoError> {
+        let total_len = self.total_in + self.fill;
+        if total_len == 0 {
+            return Ok(0);
+        }
+        if (matches!(self.engine.padding, Padding::Padded) && !total_len.is_multiple_of(4)) ||
+            total_len % 4 == 1
+        {
+            return Err(DecodeError::InvalidLength(total_len).into());
+        }
+
+        let mut out_buf = [0u8; 3];
+        let decoded = match self
+            .engine
+            .decode_slice(&self.buf[..self.fill], &mut out_buf)
+        {
+            Ok(slice) => slice,
+            Err(DecodeSliceError::Decode(err)) => {
+                return Err(adjust_decode_error(err, self.total_in).into());
+            }
+            Err(DecodeSliceError::OutputSliceTooSmall) => {
+                unreachable!("<= 4 Base64 chars always decode to <= 3 bytes")
+            }
+        };
+        writer.write_all(decoded)?;
+        Ok(self.total_out + decoded.len())
     }
 }
 
@@ -930,6 +1188,11 @@ mod tests {
         // Slice bounds checks
         let mut tiny_enc = [0u8; 3];
         assert_eq!(Engine::STANDARD.encode_slice(b"f", &mut tiny_enc), Err(EncodeSliceError));
+        assert_eq!(
+            format_display::<64>(&EncodeSliceError).as_str(),
+            "output slice is too small for Base64 encoding"
+        );
+        let _: &dyn core::error::Error = &EncodeSliceError;
 
         let mut tiny_dec = [0xAAu8; 2];
         assert_eq!(
@@ -947,6 +1210,156 @@ mod tests {
                 byte: b'$'
             }))
         );
+    }
+
+    #[cfg(feature = "amplify_io")]
+    struct PartialReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+        interrupt_next: bool,
+    }
+
+    #[cfg(feature = "amplify_io")]
+    impl<'a> PartialReader<'a> {
+        const fn new(data: &'a [u8], step: usize) -> Self {
+            Self {
+                data,
+                pos: 0,
+                step,
+                interrupt_next: true,
+            }
+        }
+    }
+
+    #[cfg(feature = "amplify_io")]
+    impl Read for PartialReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(IoError::from_kind(ErrorKind::Interrupted));
+            }
+            self.interrupt_next = true;
+            if buf.is_empty() || self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.step).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[cfg(feature = "amplify_io")]
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn streaming_io() {
+        use amplify_io::Cursor;
+
+        // Multi-chunk streaming encode/decode with 1-byte partial + interrupted
+        // reads.
+        let mut raw_buf = [0u8; 260];
+        let mut expected_buf = [0u8; 512];
+        let mut dec_expected_buf = [0u8; 260];
+
+        for len in [0usize, 1, 2, 3, 4, 95, 96, 97, 192, 193, 260] {
+            for (i, slot) in raw_buf[..len].iter_mut().enumerate() {
+                *slot = u8::try_from((i * 43 + 7) & 0xFF).expect("masked to u8");
+            }
+            let raw = &raw_buf[..len];
+
+            for engine in [
+                Engine::STANDARD,
+                Engine::STANDARD_NO_PAD,
+                Engine::URL_SAFE,
+                Engine::URL_SAFE_NO_PAD,
+            ] {
+                let expected = engine
+                    .encode_slice(raw, &mut expected_buf)
+                    .expect("stack buffer fits");
+
+                // encode_to & decode_to
+                let mut enc_cur = Cursor::new([0u8; 512]);
+                let n = engine.encode_to(raw, &mut enc_cur).expect("encode_to");
+                assert_eq!(n, expected.len());
+                assert_eq!(&enc_cur.get_ref()[..n], expected.as_bytes());
+
+                let mut dec_cur = Cursor::new([0u8; 260]);
+                let dn = engine
+                    .decode_to(expected.as_bytes(), &mut dec_cur)
+                    .expect("decode_to");
+                assert_eq!(dn, raw.len());
+                assert_eq!(&dec_cur.get_ref()[..dn], raw);
+                assert_eq!(engine.decoded_len(expected.as_bytes()), Ok(raw.len()));
+
+                // encode_reader & decode_reader with 1-byte reads + Interrupted
+                let mut r_raw = PartialReader::new(raw, 1);
+                let mut enc_cur2 = Cursor::new([0u8; 512]);
+                let n2 = engine
+                    .encode_reader(&mut r_raw, &mut enc_cur2)
+                    .expect("encode_reader");
+                assert_eq!(n2, expected.len());
+                assert_eq!(&enc_cur2.get_ref()[..n2], expected.as_bytes());
+
+                let mut r_enc = PartialReader::new(expected.as_bytes(), 1);
+                let mut dec_cur2 = Cursor::new([0u8; 260]);
+                let dn2 = engine
+                    .decode_reader(&mut r_enc, &mut dec_cur2)
+                    .expect("decode_reader");
+                assert_eq!(dn2, raw.len());
+                assert_eq!(&dec_cur2.get_ref()[..dn2], raw);
+
+                // Compare decode_slice consistency
+                assert_eq!(
+                    engine
+                        .decode_slice(expected.as_bytes(), &mut dec_expected_buf)
+                        .expect("decode_slice"),
+                    raw
+                );
+            }
+        }
+
+        // decode_to validates input before writing any bytes to writer.
+        let mut untouched = Cursor::new([0xAAu8; 16]);
+        assert_eq!(
+            Engine::STANDARD.decode_to(b"Zm9vZm$v", &mut untouched),
+            Err(DecodeIoError::Decode(DecodeError::InvalidByte {
+                offset: 6,
+                byte: b'$'
+            }))
+        );
+        assert_eq!(untouched.position(), 0);
+        assert_eq!(*untouched.get_ref(), [0xAAu8; 16]);
+
+        // Streaming DecodeError parity & derived Display / Error traits.
+        let mut sink = Cursor::new([0u8; 64]);
+        let bad_byte = Engine::STANDARD
+            .decode_reader(&mut PartialReader::new(b"Zm9vZm$v", 1), &mut sink)
+            .expect_err("must reject invalid byte");
+        assert_eq!(
+            bad_byte,
+            DecodeIoError::Decode(DecodeError::InvalidByte {
+                offset: 6,
+                byte: b'$'
+            })
+        );
+        let as_err: &dyn core::error::Error = &bad_byte;
+        assert_eq!(format_display::<64>(as_err).as_str(), "invalid Base64 byte 0x24 at offset 6.");
+
+        let bad_pad = Engine::STANDARD
+            .decode_reader(&mut PartialReader::new(b"Zg==Zm9v", 1), &mut sink)
+            .expect_err("must reject interior padding");
+        assert_eq!(bad_pad, DecodeIoError::Decode(DecodeError::InvalidPadding));
+
+        let bad_len = Engine::STANDARD
+            .decode_reader(&mut PartialReader::new(b"Zm9vZg", 1), &mut sink)
+            .expect_err("must reject unpadded in padded mode");
+        assert_eq!(bad_len, DecodeIoError::Decode(DecodeError::InvalidLength(6)));
+
+        let bad_tail = Engine::URL_SAFE_NO_PAD
+            .decode_reader(&mut PartialReader::new(b"Zm9vZh", 1), &mut sink)
+            .expect_err("must reject trailing bits");
+        assert_eq!(bad_tail, DecodeIoError::Decode(DecodeError::TrailingBits { offset: 5 }));
     }
 
     #[cfg(feature = "alloc")]
