@@ -19,140 +19,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Benchmarks comparing `baid64` against the `base64` crate across slice,
+//! Benchmarks comparing `baid64::base64` (this crate's RFC 4648 Base64 module)
+//! against the standalone `base64` crate across zero-allocation slice,
 //! custom-alphabet, `Display`, allocating, and streaming I/O APIs.
 
-use std::env;
-use std::fmt::Write as _;
+mod common;
+
+use core::fmt::Write as _;
 use std::hint::black_box;
 #[cfg(feature = "amplify_io")]
 use std::io::{self, Cursor as StdCursor, Read as _, Write as _};
-#[cfg(not(any(miri, target_arch = "wasm32")))]
-use std::time::{Duration, Instant};
 
-use baid64::BAID64_ALPHABET;
 #[cfg(feature = "amplify_io")]
 use baid64::amplify_io::Cursor as AmplifyCursor;
-use baid64::baid64::ENGINE as BAID64_ENGINE;
-use baid64::base64::{self as own_b64, Engine as OwnEngine};
+use baid64::base64::{
+    self as own_b64, Alphabet as OwnAlphabet, Engine as OwnEngine, Padding as OwnPadding,
+};
 use base64::Engine as _;
 use base64::alphabet::Alphabet as ExtAlphabet;
 use base64::display::Base64Display as ExtDisplay;
 use base64::engine::GeneralPurpose;
 use base64::engine::general_purpose::{
-    NO_PAD, STANDARD as EXT_STANDARD, URL_SAFE_NO_PAD as EXT_URL_SAFE_NO_PAD,
+    NO_PAD, STANDARD as EXT_STANDARD, STANDARD_NO_PAD as EXT_STANDARD_NO_PAD,
+    URL_SAFE_NO_PAD as EXT_URL_SAFE_NO_PAD,
 };
 #[cfg(feature = "amplify_io")]
 use base64::read::DecoderReader;
 #[cfg(feature = "amplify_io")]
 use base64::write::EncoderWriter;
+use common::{Config, SinkBuf, Stats, fmt_latency, fmt_size, make_data, measure, mib_per_sec};
 
-struct Config {
-    bench_mode: bool,
-    list_only: bool,
-    filter: Option<String>,
-}
-
-impl Config {
-    fn from_args() -> Self {
-        let mut bench_mode = false;
-        let mut list_only = false;
-        let mut filter = None;
-
-        for arg in env::args().skip(1) {
-            match arg.as_str() {
-                "--bench" => bench_mode = true,
-                "--list" => list_only = true,
-                s if s.starts_with('-') => {}
-                _ => filter = Some(arg),
-            }
-        }
-
-        if cfg!(any(miri, target_arch = "wasm32")) {
-            bench_mode = false;
-        }
-
-        Self {
-            bench_mode,
-            list_only,
-            filter,
-        }
-    }
-
-    fn matches(&self, label: &str, size: usize) -> bool {
-        let Some(ref pat) = self.filter else {
-            return true;
-        };
-        let full = format!("{label} {}", fmt_size(size));
-        full.contains(pat.as_str())
-    }
-}
-
-struct Stats {
-    median_ns: f64,
-    mad_pct: f64,
-}
-
-#[cfg(not(any(miri, target_arch = "wasm32")))]
-fn measure<F: FnMut()>(mut f: F) -> Stats {
-    let start = Instant::now();
-    let mut iters = 1u64;
-    loop {
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            f();
-        }
-        let elapsed = t0.elapsed();
-        if elapsed >= Duration::from_millis(3) || iters >= 1_000_000 {
-            let ns_per_iter = (elapsed.as_nanos() as f64) / (iters as f64);
-            let target = (3_000_000.0 / ns_per_iter.max(1.0)) as u64;
-            iters = target.clamp(1, 2_000_000);
-            break;
-        }
-        iters = iters.saturating_mul(4);
-        if start.elapsed() > Duration::from_millis(80) {
-            break;
-        }
-    }
-
-    for _ in 0..2 {
-        for _ in 0..iters {
-            f();
-        }
-    }
-
-    const SAMPLES: usize = 25;
-    let mut samples = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            f();
-        }
-        let ns = (t0.elapsed().as_nanos() as f64) / (iters as f64);
-        samples.push(ns);
-    }
-    samples.sort_by(f64::total_cmp);
-    let median_ns = samples[SAMPLES / 2];
-
-    let mut devs: Vec<f64> = samples.iter().map(|x| (x - median_ns).abs()).collect();
-    devs.sort_by(f64::total_cmp);
-    let mad = devs[SAMPLES / 2];
-    let mad_pct = if median_ns > 0.0 {
-        (mad / median_ns) * 100.0
-    } else {
-        0.0
-    };
-    Stats { median_ns, mad_pct }
-}
-
-#[cfg(any(miri, target_arch = "wasm32"))]
-fn measure<F: FnMut()>(mut f: F) -> Stats {
-    f();
-    Stats {
-        median_ns: 1.0,
-        mad_pct: 0.0,
-    }
-}
+const CUSTOM_ALPHABET_STR: &str =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._";
 
 fn run_pair<F1, F2>(cfg: &Config, label: &str, size: usize, mut own_fn: F1, mut ext_fn: F2)
 where
@@ -172,47 +70,10 @@ where
     print_row(label, size, &own, &ext);
 }
 
-fn make_data(len: usize) -> Vec<u8> {
-    let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ (len as u64);
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state & 0xFF) as u8
-        })
-        .collect()
-}
-
-fn mib_per_sec(bytes: usize, ns: f64) -> f64 {
-    if ns <= 0.0 {
-        return 0.0;
-    }
-    ((bytes as f64) / (1024.0 * 1024.0)) / (ns * 1e-9)
-}
-
-fn fmt_size(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{} MiB", bytes / (1024 * 1024))
-    } else if bytes >= 1024 {
-        format!("{} KiB", bytes / 1024)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn fmt_latency(ns: f64) -> String {
-    if ns >= 10_000.0 {
-        format!("{:>8.2} us", ns / 1_000.0)
-    } else {
-        format!("{:>8.2} ns", ns)
-    }
-}
-
 fn print_separator(cfg: &Config) {
     if cfg.bench_mode {
         println!(
-            "|------------------------------|---------|--------------------------------------|--------------------------------------|----------------------------|"
+            "|------------------------------|---------|--------------------------------------|--------------------------------------|-----------------|"
         );
     }
 }
@@ -223,7 +84,7 @@ fn print_row(label: &str, size: usize, own: &Stats, ext: &Stats) {
     let ratio = own.median_ns / ext.median_ns;
     println!(
         "| {:<28} | {:>7} | {} ({:>7.1} MiB/s, +-{:>4.1}%) | {} ({:>7.1} MiB/s, +-{:>4.1}%) | \
-         {:>25.2}x |",
+         {:>14.2}x |",
         label,
         fmt_size(size),
         fmt_latency(own.median_ns),
@@ -234,27 +95,6 @@ fn print_row(label: &str, size: usize, own: &Stats, ext: &Stats) {
         ext.mad_pct,
         ratio,
     );
-}
-
-struct SinkBuf {
-    buf: Vec<u8>,
-}
-
-impl SinkBuf {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-        }
-    }
-
-    fn clear(&mut self) { self.buf.clear(); }
-}
-
-impl std::fmt::Write for SinkBuf {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.buf.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
 }
 
 fn bench_slices(cfg: &Config) {
@@ -393,7 +233,67 @@ fn bench_alphabets_and_display(cfg: &Config) {
 
     print_separator(cfg);
 
-    // 4. URL_SAFE_NO_PAD encode_slice & decode_slice
+    // 4. STANDARD_NO_PAD & URL_SAFE_NO_PAD encode_slice & decode_slice
+    for &size in custom_sizes {
+        let raw = make_data(size);
+        let enc_len = OwnEngine::STANDARD_NO_PAD
+            .encoded_len(size)
+            .expect("encoded length fits in usize");
+        let mut own_out = vec![0u8; enc_len];
+        let mut ext_out = vec![0u8; enc_len];
+
+        let ext_n = EXT_STANDARD_NO_PAD
+            .encode_slice(&raw, &mut ext_out)
+            .expect("encode_slice succeeds");
+        let own_s = OwnEngine::STANDARD_NO_PAD
+            .encode_slice(&raw, &mut own_out)
+            .expect("encode_slice succeeds");
+        assert_eq!(own_s.as_bytes(), &ext_out[..ext_n]);
+
+        run_pair(
+            cfg,
+            "encode_slice (STD_NO_PAD)",
+            size,
+            || {
+                let s = OwnEngine::STANDARD_NO_PAD
+                    .encode_slice(black_box(&raw), black_box(&mut own_out))
+                    .expect("encode_slice succeeds");
+                black_box(s);
+            },
+            || {
+                let n = EXT_STANDARD_NO_PAD
+                    .encode_slice(black_box(&raw), black_box(&mut ext_out))
+                    .expect("encode_slice succeeds");
+                black_box(n);
+            },
+        );
+
+        let enc_bytes = ext_out[..ext_n].to_vec();
+        let dec_cap = base64::decoded_len_estimate(enc_bytes.len());
+        let mut own_dec = vec![0u8; dec_cap];
+        let mut ext_dec = vec![0u8; dec_cap];
+
+        run_pair(
+            cfg,
+            "decode_slice (STD_NO_PAD)",
+            size,
+            || {
+                let d = OwnEngine::STANDARD_NO_PAD
+                    .decode_slice(black_box(&enc_bytes), black_box(&mut own_dec))
+                    .expect("decode_slice succeeds");
+                black_box(d.len());
+            },
+            || {
+                let n = EXT_STANDARD_NO_PAD
+                    .decode_slice(black_box(&enc_bytes), black_box(&mut ext_dec))
+                    .expect("decode_slice succeeds");
+                black_box(n);
+            },
+        );
+    }
+
+    print_separator(cfg);
+
     for &size in custom_sizes {
         let raw = make_data(size);
         let enc_len = OwnEngine::URL_SAFE_NO_PAD
@@ -454,38 +354,60 @@ fn bench_alphabets_and_display(cfg: &Config) {
 
     print_separator(cfg);
 
-    // 5. Custom BAID64_ALPHABET unpadded
-    let ext_baid_alpha = ExtAlphabet::new(BAID64_ALPHABET).expect("valid Baid64 alphabet");
-    let ext_baid_engine = GeneralPurpose::new(&ext_baid_alpha, NO_PAD);
+    // 5. Custom Alphabet::new + unpadded Engine
+    let own_custom_alpha =
+        OwnAlphabet::new(CUSTOM_ALPHABET_STR).expect("valid custom Base64 alphabet");
+    let own_custom_engine = OwnEngine::new(own_custom_alpha, OwnPadding::Unpadded);
+    let ext_custom_alpha =
+        ExtAlphabet::new(CUSTOM_ALPHABET_STR).expect("valid custom Base64 alphabet");
+    let ext_custom_engine = GeneralPurpose::new(&ext_custom_alpha, NO_PAD);
+
+    run_pair(
+        cfg,
+        "Alphabet+Engine::new",
+        64,
+        || {
+            let alpha = OwnAlphabet::new(black_box(CUSTOM_ALPHABET_STR))
+                .expect("valid custom Base64 alphabet");
+            let engine = OwnEngine::new(alpha, OwnPadding::Unpadded);
+            black_box(engine);
+        },
+        || {
+            let alpha = ExtAlphabet::new(black_box(CUSTOM_ALPHABET_STR))
+                .expect("valid custom Base64 alphabet");
+            let engine = GeneralPurpose::new(&alpha, NO_PAD);
+            black_box(engine);
+        },
+    );
 
     for &size in custom_sizes {
         let raw = make_data(size);
-        let enc_len = BAID64_ENGINE
+        let enc_len = own_custom_engine
             .encoded_len(size)
             .expect("encoded length fits in usize");
         let mut own_out = vec![0u8; enc_len];
         let mut ext_out = vec![0u8; enc_len];
 
-        let ext_n = ext_baid_engine
+        let ext_n = ext_custom_engine
             .encode_slice(&raw, &mut ext_out)
             .expect("encode_slice succeeds");
-        let own_s = BAID64_ENGINE
+        let own_s = own_custom_engine
             .encode_slice(&raw, &mut own_out)
             .expect("encode_slice succeeds");
         assert_eq!(own_s.as_bytes(), &ext_out[..ext_n]);
 
         run_pair(
             cfg,
-            "encode_slice (BAID64)",
+            "encode_slice (CUSTOM)",
             size,
             || {
-                let s = BAID64_ENGINE
+                let s = own_custom_engine
                     .encode_slice(black_box(&raw), black_box(&mut own_out))
                     .expect("encode_slice succeeds");
                 black_box(s);
             },
             || {
-                let n = ext_baid_engine
+                let n = ext_custom_engine
                     .encode_slice(black_box(&raw), black_box(&mut ext_out))
                     .expect("encode_slice succeeds");
                 black_box(n);
@@ -497,10 +419,10 @@ fn bench_alphabets_and_display(cfg: &Config) {
         let mut own_dec = vec![0u8; dec_cap];
         let mut ext_dec = vec![0u8; dec_cap];
 
-        let d1 = BAID64_ENGINE
+        let d1 = own_custom_engine
             .decode_slice(&enc_bytes, &mut own_dec)
             .expect("decode_slice succeeds");
-        let n2 = ext_baid_engine
+        let n2 = ext_custom_engine
             .decode_slice(&enc_bytes, &mut ext_dec)
             .expect("decode_slice succeeds");
         assert_eq!(d1, &ext_dec[..n2]);
@@ -508,16 +430,16 @@ fn bench_alphabets_and_display(cfg: &Config) {
 
         run_pair(
             cfg,
-            "decode_slice (BAID64)",
+            "decode_slice (CUSTOM)",
             size,
             || {
-                let d = BAID64_ENGINE
+                let d = own_custom_engine
                     .decode_slice(black_box(&enc_bytes), black_box(&mut own_dec))
                     .expect("decode_slice succeeds");
                 black_box(d.len());
             },
             || {
-                let n = ext_baid_engine
+                let n = ext_custom_engine
                     .decode_slice(black_box(&enc_bytes), black_box(&mut ext_dec))
                     .expect("decode_slice succeeds");
                 black_box(n);
@@ -607,6 +529,44 @@ fn bench_alloc(cfg: &Config) {
             || {
                 let v = EXT_STANDARD
                     .decode(black_box(&encoded))
+                    .expect("decode succeeds");
+                black_box(v);
+            },
+        );
+    }
+
+    let url_alloc_sizes: &[usize] = &[32, 256];
+    for &size in url_alloc_sizes {
+        let raw = make_data(size);
+        let encoded_url = own_b64::encode_url(&raw);
+        assert_eq!(encoded_url, EXT_URL_SAFE_NO_PAD.encode(&raw));
+        assert_eq!(own_b64::decode_url(&encoded_url).expect("decode_url succeeds"), raw.as_slice());
+
+        run_pair(
+            cfg,
+            "encode_url -> String",
+            size,
+            || {
+                let s = own_b64::encode_url(black_box(&raw));
+                black_box(s);
+            },
+            || {
+                let s = EXT_URL_SAFE_NO_PAD.encode(black_box(&raw));
+                black_box(s);
+            },
+        );
+
+        run_pair(
+            cfg,
+            "decode_url -> Vec<u8>",
+            size,
+            || {
+                let v = own_b64::decode_url(black_box(&encoded_url)).expect("decode_url succeeds");
+                black_box(v);
+            },
+            || {
+                let v = EXT_URL_SAFE_NO_PAD
+                    .decode(black_box(&encoded_url))
                     .expect("decode succeeds");
                 black_box(v);
             },
@@ -764,14 +724,15 @@ fn main() {
 
     if cfg.bench_mode {
         println!(
-            "=== Benchmark: baid64 {} vs base64 0.23.1 (alloc = {}, amplify_io = {}) ===\n",
+            "=== Benchmark: baid64::base64 ({}) vs ::base64 0.23.1 (alloc = {}, amplify_io = {}) \
+             ===\n",
             env!("CARGO_PKG_VERSION"),
             cfg!(feature = "alloc"),
             cfg!(feature = "amplify_io"),
         );
         println!(
-            "| Operation                    | Size    | baid64                               | \
-             base64 0.23.1                        | Time Ratio (baid64/base64) |"
+            "| Operation                    | Size    | baid64::base64                       | \
+             ::base64 0.23.1                      | Ratio (own/ext) |"
         );
         print_separator(&cfg);
     }
@@ -787,8 +748,8 @@ fn main() {
 
     if cfg.bench_mode && !cfg!(feature = "amplify_io") {
         println!(
-            "\nNote: pass `--all-features` (`cargo bench --all-features`) to include `amplify_io` \
-             streaming benchmarks."
+            "\nNote: pass `--all-features` (`cargo bench --bench base64 --all-features`) to \
+             include `amplify_io` streaming benchmarks."
         );
     }
 }
