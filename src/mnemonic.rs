@@ -1595,12 +1595,11 @@ mod tests {
     impl<const N: usize> Write for StackStr<N> {
         fn write_str(&mut self, s: &str) -> fmt::Result {
             let bytes = s.as_bytes();
-            let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
-            self.buf
-                .get_mut(self.len..end)
-                .ok_or(fmt::Error)?
-                .copy_from_slice(bytes);
-            self.len = end;
+            if bytes.len() > N - self.len {
+                return Err(fmt::Error);
+            }
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
             Ok(())
         }
     }
@@ -1619,10 +1618,16 @@ mod tests {
 
     fn decode_stack<const N: usize>(input: &[u8]) -> Result<usize, DecodeError> {
         let mut out = [0u8; N];
-        match decode_slice(input, &mut out) {
-            Ok(slice) => Ok(slice.len()),
-            Err(DecodeSliceError::Decode(err)) => Err(err),
-            Err(DecodeSliceError::OutputSliceTooSmall) => panic!("stack decode buffer too small"),
+        match decoded_len(input) {
+            Ok(n) => {
+                let slice = decode_slice(input, &mut out).expect("stack decode buffer fits");
+                assert_eq!(slice.len(), n);
+                Ok(n)
+            }
+            Err(err) => {
+                assert_eq!(decode_slice(input, &mut out), Err(DecodeSliceError::Decode(err)));
+                Err(err)
+            }
         }
     }
 
@@ -1646,9 +1651,18 @@ mod tests {
 
         assert_eq!(encode_slice(b"", &mut enc_buf), Ok(""));
         assert_eq!(format_display::<16>(display(b"")).as_str(), "");
+        assert_eq!(format_display::<16>(display(&[0u8])).as_str(), "academy");
         assert_eq!(decode_slice(b"", &mut dec_buf), Ok([].as_slice()));
         assert_eq!(word_count(0), 0);
+        assert_eq!(word_count(1), 1);
+        assert_eq!(word_count(2), 2);
+        assert_eq!(word_count(3), 3);
+        assert_eq!(word_count(4), 3);
+        assert_eq!(word_count(5), 4);
         assert_eq!(max_encoded_len(0), Some(0));
+        assert_eq!(max_encoded_len(usize::MAX), None);
+        assert_eq!(max_encoded_len((usize::MAX / TRIPLE_MAX_LEN) * 4 + 1), None);
+        assert_eq!(max_encoded_len((usize::MAX / TRIPLE_MAX_LEN) * 4), None);
         assert_eq!(max_decoded_len(0), 0);
 
         let mut raw_buf = [0u8; 140];
@@ -1694,6 +1708,31 @@ mod tests {
         );
         assert_eq!(TRIPLE, WordTriple::from_u32_le(u32::from_le_bytes([0xBD, 0x8E, 0x9F, 0xE9])));
         assert!(WordTriple::encode([0, 0, 0, 0]) < WordTriple::encode([1, 0, 0, 0]));
+        assert_eq!(
+            WordTriple::encode([0, 0, 0, 0]).partial_cmp(&WordTriple::encode([1, 0, 0, 0])),
+            Some(Ordering::Less)
+        );
+        assert_eq!(WordTriple::encode([0, 0, 0, 0]).len(), TRIPLE_MAX_LEN);
+        assert_eq!(Deref::deref(&TRIPLE), TRIPLE.as_str());
+        let as_str_ref: &str = TRIPLE.as_ref();
+        assert_eq!(as_str_ref, TRIPLE.as_str());
+        let as_bytes_ref: &[u8] = TRIPLE.as_ref();
+        assert_eq!(as_bytes_ref, TRIPLE.as_bytes());
+
+        struct TestHasher(u64);
+        impl Hasher for TestHasher {
+            fn finish(&self) -> u64 { self.0 }
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 = self.0.wrapping_mul(131).wrapping_add(u64::from(b));
+                }
+            }
+        }
+        let mut h1 = TestHasher(0);
+        let mut h2 = TestHasher(0);
+        TRIPLE.hash(&mut h1);
+        TRIPLE.as_str().hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
 
         const IDX_ACADEMY: Option<u16> = word_index("academy");
         const IDX_YES: Option<u16> = word_index("yes");
@@ -1701,6 +1740,16 @@ mod tests {
         assert_eq!(IDX_ACADEMY, Some(0));
         assert_eq!(IDX_YES, Some(1632));
         assert_eq!(IDX_NONE, None);
+
+        // Runtime binary-search misses including prefix/extension length
+        // comparisons.
+        assert_eq!(word_index(""), None);
+        assert_eq!(word_index("ab"), None);
+        assert_eq!(word_index("academ"), None);
+        assert_eq!(word_index("adams"), None);
+        assert_eq!(word_index("aaa"), None);
+        assert_eq!(word_index("zzzz"), None);
+        assert_eq!(word_index("notaword"), None);
 
         for (i, &w) in WORDS.iter().enumerate() {
             assert_eq!(word_index(w), Some(u16::try_from(i).expect("fits u16")));
@@ -1769,6 +1818,8 @@ mod tests {
     #[test]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     fn strict_canonical_rejections_and_slice_bounds() {
+        assert_eq!(decode_stack::<4>(b"academy"), Ok(1));
+
         // 8-bit remainder overflow: index 256 > 0xFF
         assert_eq!(
             decode_stack::<16>(WORDS[256].as_bytes()),
@@ -1935,6 +1986,57 @@ mod tests {
             }))
         );
         assert_eq!(tiny_dec, [0xAAu8; 3], "output slice untouched on decode error");
+
+        // MnemonicDisplay propagates fmt::Error on every word, '-', and '--'
+        // write.
+        struct LimitedFmt {
+            rem: usize,
+        }
+        impl Write for LimitedFmt {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                if s.len() > self.rem {
+                    return Err(fmt::Error);
+                }
+                self.rem -= s.len();
+                Ok(())
+            }
+        }
+        let sample = [101, 2, 240, 6, 108, 11, 20, 97];
+        for limit in 0..40 {
+            let mut w = LimitedFmt { rem: limit };
+            assert_eq!(write!(&mut w, "{}", display(&sample)), Err(fmt::Error));
+        }
+        let mut exact_w = LimitedFmt { rem: 40 };
+        assert_eq!(write!(&mut exact_w, "{}", display(&sample)), Ok(()));
+        let mut tiny_str = StackStr::<4>::new();
+        assert_eq!(write!(&mut tiny_str, "{}", display(&[0])), Err(fmt::Error));
+
+        // Error Display / core::error::Error implementations across all
+        // variants.
+        for err in [
+            DecodeError::InvalidByte {
+                offset: 0,
+                byte: b'!',
+            },
+            DecodeError::InvalidSeparator { offset: 0 },
+            DecodeError::UnrecognizedWord { offset: 0 },
+            DecodeError::UnexpectedRemainderWord { offset: 0 },
+            DecodeError::DataPastRemainder { offset: 18 },
+            DecodeError::InvalidGroupValue { offset: 16 },
+            DecodeError::InvalidRemainderValue { bits: 8, offset: 0 },
+        ] {
+            let slice_err = DecodeSliceError::from(err);
+            let as_err: &dyn core::error::Error = &slice_err;
+            assert_eq!(
+                format_display::<128>(as_err).as_str(),
+                format_display::<128>(&err).as_str()
+            );
+        }
+        let small_err: &dyn core::error::Error = &DecodeSliceError::OutputSliceTooSmall;
+        assert_eq!(
+            format_display::<96>(small_err).as_str(),
+            "output slice is too small for decoded mnemonic data."
+        );
     }
 
     #[cfg(feature = "amplify_io")]
@@ -2022,6 +2124,13 @@ mod tests {
         );
         assert_eq!(untouched.position(), 0);
         assert_eq!(*untouched.get_ref(), [0xAAu8; 16]);
+        assert_eq!(decode_to(b"academy", &mut untouched), Ok(1));
+        assert_eq!(untouched.get_ref()[0], 0);
+
+        let mut overflow_16 = StackStr::<32>::new();
+        write!(&mut overflow_16, "{}-{}", WORDS[496], WORDS[40]).expect("fits");
+        let mut overflow_32_edge = StackStr::<32>::new();
+        write!(&mut overflow_32_edge, "{}-{}-verbal", WORDS[492], WORDS[807]).expect("fits");
 
         // Streaming DecodeError parity across all error variants.
         for bad in [
@@ -2030,20 +2139,24 @@ mod tests {
             b"academy--acrobat",
             b"digital-apollo-aroma-rival-artist-rebel",
             b"digital-apollo-aroma---rival-artist-rebel",
+            b"aa",
+            b"zzzz",
             b"notaword",
             b"abcdefgh",
             b"abcdefgh!",
+            b"Academy",
+            b"academy-:",
             b"fax-quiet-consul",
             b"consul-quiet-fax--academy",
+            WORDS[256].as_bytes(),
+            overflow_16.as_str().as_bytes(),
             b"zoom-zoom-yes",
+            b"academy-academy-amen",
+            overflow_32_edge.as_str().as_bytes(),
             b"academy:acrobat",
             b"academy acrobat",
         ] {
-            let mut slice_out = [0u8; 32];
-            let expected_err = match decode_slice(bad, &mut slice_out) {
-                Err(DecodeSliceError::Decode(err)) => err,
-                other => panic!("expected DecodeError for {bad:?}, got {other:?}"),
-            };
+            let expected_err = decoded_len(bad).expect_err("slice must reject");
             let mut stream_out = Cursor::new([0u8; 32]);
             let got = decode_reader(&mut PartialReader::new(bad, 1), &mut stream_out)
                 .expect_err("stream must reject");
@@ -2053,6 +2166,101 @@ mod tests {
                 format_display::<128>(as_err).as_str(),
                 format_display::<128>(&expected_err).as_str()
             );
+        }
+        let mut valid_stream_out = Cursor::new([0u8; 32]);
+        assert_eq!(
+            decode_reader(&mut PartialReader::new(b"academy", 1), &mut valid_stream_out),
+            Ok(1)
+        );
+
+        // Failing Read / Write propagation and StreamEncoder overflow guards.
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> IoResult<usize> {
+                Err(IoError::from_kind(ErrorKind::BrokenPipe))
+            }
+        }
+
+        let mut short_out = [0u8; 64];
+        let sample = [101, 2, 240, 6, 108, 11, 20, 97];
+        for limit in 0..40 {
+            assert_eq!(
+                encode_to(&sample, &mut &mut short_out[..limit])
+                    .expect_err("encode_to write fail")
+                    .kind(),
+                ErrorKind::WriteZero
+            );
+        }
+
+        let mut sink = Cursor::new([0u8; 64]);
+        assert_eq!(
+            encode_reader(&mut FailingReader, &mut sink)
+                .expect_err("encode_reader read fail")
+                .kind(),
+            ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            encode_reader(&mut PartialReader::new(&sample, 4), &mut &mut short_out[..2])
+                .expect_err("encode_reader feed write fail")
+                .kind(),
+            ErrorKind::WriteZero
+        );
+        assert_eq!(
+            encode_reader(&mut PartialReader::new(&sample[..2], 2), &mut &mut short_out[..2])
+                .expect_err("encode_reader finish write fail")
+                .kind(),
+            ErrorKind::WriteZero
+        );
+
+        let mut overflow_feed = StreamEncoder {
+            buf: [0u8; 4],
+            fill: 3,
+            wrote_any: false,
+            written: usize::MAX - 2,
+        };
+        assert_eq!(
+            overflow_feed
+                .feed(&[0u8], &mut sink)
+                .expect_err("written overflow in feed")
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let overflow_finish = StreamEncoder {
+            buf: [0u8; 4],
+            fill: 1,
+            wrote_any: false,
+            written: usize::MAX - 2,
+        };
+        assert_eq!(
+            overflow_finish
+                .finish(&mut sink)
+                .expect_err("written overflow in finish")
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        let io_dec_err =
+            decode_reader(&mut FailingReader, &mut sink).expect_err("decode_reader read fail");
+        assert!(
+            matches!(io_dec_err, DecodeIoError::Io(ref e) if e.kind() == ErrorKind::BrokenPipe)
+        );
+        let as_io_err: &dyn core::error::Error = &io_dec_err;
+        assert!(!format_display::<96>(as_io_err).as_str().is_empty());
+
+        for encoded_case in [
+            "digital-apollo-aroma--rival-artist-rebel".as_bytes(),
+            b"academy",
+            b"academy-academy",
+            b"consul-quiet-fax",
+        ] {
+            assert!(matches!(
+                decode_to(encoded_case, &mut &mut short_out[..0]),
+                Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::WriteZero
+            ));
+            assert!(matches!(
+                decode_reader(&mut PartialReader::new(encoded_case, 8), &mut &mut short_out[..0]),
+                Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::WriteZero
+            ));
         }
     }
 
@@ -2075,5 +2283,14 @@ mod tests {
             let enc = encode(&input);
             assert_eq!(decode(&enc).expect("round-trip"), input);
         }
+
+        assert_eq!(decode("notaword"), Err(DecodeError::UnrecognizedWord { offset: 0 }));
+        assert_eq!(
+            decode("Academy"),
+            Err(DecodeError::InvalidByte {
+                offset: 0,
+                byte: b'A'
+            })
+        );
     }
 }

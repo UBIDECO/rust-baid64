@@ -3,7 +3,7 @@ name = "baid64"
 version = "0.5.0"
 description = "Easy-to-check URL-safe Base64 encoding for identities"
 keywords = ["base64", "encoding", "mnemonic"]
-categories = ["no-std", "no-std::no-alloc", "encoding", "value-formatting", "command-line-utilities"]
+categories = ["no-std", "no-std::no-alloc", "encoding", "value-formatting"]
 readme = "README.md"
 authors = ["Dr. Maxim Orlovsky <orlovsky@ubideco.org>"]
 repository = "https://github.com/UBIDECO/rust-baid64"
@@ -17,7 +17,7 @@ include = ["Cargo.toml", "README.md", "LICENSE", "SECURITY.md", "src/**"]
 name = "baid64"
 
 [features]
-default = []
+default = ["std"]
 alloc = ["amplify_str/alloc", "amplify_io?/alloc"]
 std = ["alloc", "amplify_str/std", "amplify_io?/std", "cypherhash/std"]
 amplify_io = ["dep:amplify_io", "cypherhash/amplify_io"]
@@ -29,8 +29,19 @@ amplify_str = { version = "0.2.0", default-features = false }
 amplify_io = { version = "0.2.0", optional = true, default-features = false }
 cypherhash = { version = "0.2.0", default-features = false }
 
+[dev-dependencies]
+base64 = "0.23.1"
+
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
+
+[[bench]]
+name = "baid64"
+harness = false
+
+[[bench]]
+name = "base64"
+harness = false
 
 [package.metadata.docs.rs]
 all-features = true

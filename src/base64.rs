@@ -938,12 +938,11 @@ mod tests {
     impl<const N: usize> Write for StackStr<N> {
         fn write_str(&mut self, s: &str) -> fmt::Result {
             let bytes = s.as_bytes();
-            let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
-            self.buf
-                .get_mut(self.len..end)
-                .ok_or(fmt::Error)?
-                .copy_from_slice(bytes);
-            self.len = end;
+            if bytes.len() > N - self.len {
+                return Err(fmt::Error);
+            }
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
             Ok(())
         }
     }
@@ -1066,8 +1065,45 @@ mod tests {
         assert_eq!(Engine::default(), Engine::STANDARD);
         assert_eq!(Engine::STANDARD.alphabet(), &Alphabet::STANDARD);
         assert_eq!(Engine::STANDARD.padding(), Padding::Padded);
+        assert_eq!(Padding::default(), Padding::Padded);
+        assert!(Padding::Padded < Padding::Unpadded && Padding::Unpadded < Padding::Optional);
 
+        // Runtime custom alphabet construction and round-trip.
+        let custom = Alphabet::new(crate::BAID64_ALPHABET).expect("valid custom alphabet");
+        assert_eq!(custom.as_str(), crate::BAID64_ALPHABET);
+        assert_eq!(custom.as_bytes(), crate::BAID64_ALPHABET.as_bytes());
+        let custom_engine = Engine::new(custom, Padding::Optional);
+        let mut custom_enc = [0u8; 8];
+        let mut custom_dec = [0u8; 4];
+        let enc_s = custom_engine
+            .encode_slice(&[0xFB, 0xFF, 0xFE], &mut custom_enc)
+            .expect("fits");
+        assert_eq!(enc_s, "_~~_");
+        assert_eq!(
+            custom_engine.decode_slice(enc_s.as_bytes(), &mut custom_dec),
+            Ok([0xFB, 0xFF, 0xFE].as_slice())
+        );
+
+        // Overflow and length helpers across all padding modes.
+        assert_eq!(Engine::STANDARD.encoded_len(usize::MAX), None);
+        assert_eq!(Engine::STANDARD_NO_PAD.encoded_len(usize::MAX), None);
+        assert_eq!(custom_engine.encoded_len(usize::MAX), None);
+        assert_eq!(Engine::max_decoded_len(0), 0);
+        assert_eq!(Engine::max_decoded_len(1), 0);
+        assert_eq!(Engine::max_decoded_len(2), 1);
+        assert_eq!(Engine::max_decoded_len(3), 2);
+        assert_eq!(Engine::max_decoded_len(4), 3);
+        assert_eq!(Engine::max_decoded_len(6), 4);
+        assert_eq!(Engine::max_decoded_len(7), 5);
+        assert_eq!(Engine::STANDARD.decoded_len(b""), Ok(0));
+        assert_eq!(Engine::STANDARD.decoded_len(b"Zg=="), Ok(1));
+        assert_eq!(Engine::STANDARD.decoded_len(b"Zm8="), Ok(2));
+        assert_eq!(Engine::STANDARD.decoded_len(b"Zm9v"), Ok(3));
+        assert_eq!(Engine::STANDARD.decoded_len(b"A"), Err(DecodeError::InvalidLength(1)));
+
+        assert_eq!(Alphabet::new(""), Err(AlphabetError::InvalidLength(0)));
         assert_eq!(Alphabet::new("short"), Err(AlphabetError::InvalidLength(5)));
+        assert_eq!(Alphabet::new(&STANDARD_ALPHABET[..63]), Err(AlphabetError::InvalidLength(63)));
         let mut with_space = [0u8; 64];
         with_space.copy_from_slice(STANDARD_ALPHABET.as_bytes());
         with_space[63] = b' ';
@@ -1075,9 +1111,19 @@ mod tests {
             Alphabet::new(core::str::from_utf8(&with_space).expect("ascii")),
             Err(AlphabetError::NonGraphicAscii(b' '))
         );
+        with_space[63] = 0x7F;
+        assert_eq!(
+            Alphabet::new(core::str::from_utf8(&with_space).expect("ascii")),
+            Err(AlphabetError::NonGraphicAscii(0x7F))
+        );
+        // 62 ASCII chars + 2-byte UTF-8 'é' (0xC3, 0xA9) = 64 bytes total.
+        let non_ascii_64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789é";
+        assert_eq!(non_ascii_64.len(), 64);
+        assert_eq!(Alphabet::new(non_ascii_64), Err(AlphabetError::NonGraphicAscii(0xC3)));
+
         let mut with_pad = [0u8; 64];
         with_pad.copy_from_slice(STANDARD_ALPHABET.as_bytes());
-        with_pad[63] = b'=';
+        with_pad[0] = b'=';
         assert_eq!(
             Alphabet::new(core::str::from_utf8(&with_pad).expect("ascii")),
             Err(AlphabetError::ReservedPaddingByte)
@@ -1089,6 +1135,16 @@ mod tests {
             Alphabet::new(core::str::from_utf8(&with_dup).expect("ascii")),
             Err(AlphabetError::DuplicateByte(b'A'))
         );
+
+        for err in [
+            AlphabetError::InvalidLength(5),
+            AlphabetError::NonGraphicAscii(b' '),
+            AlphabetError::ReservedPaddingByte,
+            AlphabetError::DuplicateByte(b'A'),
+        ] {
+            let as_err: &dyn core::error::Error = &err;
+            assert!(!format_display::<96>(as_err).as_str().is_empty());
+        }
     }
 
     #[test]
@@ -1112,6 +1168,10 @@ mod tests {
             let mut buf = [0u8; 16];
             opt.decode_slice(s.as_bytes(), &mut buf).map(|b| b.len())
         };
+
+        assert_eq!(decode_std("Zm9v"), Ok(3));
+        assert_eq!(decode_nopad("Zm9v"), Ok(3));
+        assert_eq!(decode_opt("Zm9v"), Ok(3));
 
         // Invalid lengths
         assert_eq!(decode_std("A"), Err(DecodeSliceError::Decode(DecodeError::InvalidLength(1))));
@@ -1210,6 +1270,34 @@ mod tests {
                 byte: b'$'
             }))
         );
+
+        // Display formatter propagates fmt::Error when sink overflows.
+        let mut tiny_fmt = StackStr::<2>::new();
+        assert_eq!(write!(&mut tiny_fmt, "{}", display(b"foo")), Err(fmt::Error));
+
+        // Error Display / core::error::Error implementations across all
+        // variants.
+        for dec_err in [
+            DecodeError::InvalidByte {
+                offset: 1,
+                byte: b'?',
+            },
+            DecodeError::InvalidLength(5),
+            DecodeError::InvalidPadding,
+            DecodeError::TrailingBits { offset: 2 },
+        ] {
+            let slice_err = DecodeSliceError::from(dec_err);
+            let as_err: &dyn core::error::Error = &slice_err;
+            assert_eq!(
+                format_display::<96>(as_err).as_str(),
+                format_display::<96>(&dec_err).as_str()
+            );
+        }
+        let small_err: &dyn core::error::Error = &DecodeSliceError::OutputSliceTooSmall;
+        assert_eq!(
+            format_display::<96>(small_err).as_str(),
+            "output slice is too small for decoded Base64 data."
+        );
     }
 
     #[cfg(feature = "amplify_io")]
@@ -1262,6 +1350,8 @@ mod tests {
         let mut expected_buf = [0u8; 512];
         let mut dec_expected_buf = [0u8; 260];
 
+        let opt_engine = Engine::new(Alphabet::STANDARD, Padding::Optional);
+
         for len in [0usize, 1, 2, 3, 4, 95, 96, 97, 192, 193, 260] {
             for (i, slot) in raw_buf[..len].iter_mut().enumerate() {
                 *slot = u8::try_from((i * 43 + 7) & 0xFF).expect("masked to u8");
@@ -1273,6 +1363,7 @@ mod tests {
                 Engine::STANDARD_NO_PAD,
                 Engine::URL_SAFE,
                 Engine::URL_SAFE_NO_PAD,
+                opt_engine,
             ] {
                 let expected = engine
                     .encode_slice(raw, &mut expected_buf)
@@ -1317,6 +1408,21 @@ mod tests {
                     raw
                 );
             }
+
+            // Optional padding engine also accepts padded Base64 streams.
+            let std_padded = Engine::STANDARD
+                .encode_slice(raw, &mut expected_buf)
+                .expect("fits");
+            let mut opt_cur = Cursor::new([0u8; 260]);
+            let opt_n = opt_engine
+                .decode_to(std_padded.as_bytes(), &mut opt_cur)
+                .expect("opt decode_to padded");
+            assert_eq!(&opt_cur.get_ref()[..opt_n], raw);
+            let mut opt_cur2 = Cursor::new([0u8; 260]);
+            let opt_n2 = opt_engine
+                .decode_reader(&mut PartialReader::new(std_padded.as_bytes(), 3), &mut opt_cur2)
+                .expect("opt decode_reader padded");
+            assert_eq!(&opt_cur2.get_ref()[..opt_n2], raw);
         }
 
         // decode_to validates input before writing any bytes to writer.
@@ -1330,6 +1436,8 @@ mod tests {
         );
         assert_eq!(untouched.position(), 0);
         assert_eq!(*untouched.get_ref(), [0xAAu8; 16]);
+        assert_eq!(Engine::STANDARD.decode_to(b"Zm9v", &mut untouched), Ok(3));
+        assert_eq!(&untouched.get_ref()[..3], b"foo");
 
         // Streaming DecodeError parity & derived Display / Error traits.
         let mut sink = Cursor::new([0u8; 64]);
@@ -1360,6 +1468,120 @@ mod tests {
             .decode_reader(&mut PartialReader::new(b"Zm9vZh", 1), &mut sink)
             .expect_err("must reject trailing bits");
         assert_eq!(bad_tail, DecodeIoError::Decode(DecodeError::TrailingBits { offset: 5 }));
+
+        // Interior chunk invalid byte exercises adjust_decode_error in
+        // StreamDecoder::feed.
+        let bad_interior = Engine::STANDARD
+            .decode_reader(&mut PartialReader::new(b"Zm9vZm$vYmFy", 12), &mut sink)
+            .expect_err("must reject interior invalid byte");
+        assert_eq!(
+            bad_interior,
+            DecodeIoError::Decode(DecodeError::InvalidByte {
+                offset: 6,
+                byte: b'$'
+            })
+        );
+
+        // Failing Read / Write propagation and StreamEncoder overflow guards.
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> IoResult<usize> {
+                Err(IoError::from_kind(ErrorKind::BrokenPipe))
+            }
+        }
+
+        let mut short_out = [0u8; 16];
+        assert_eq!(
+            Engine::STANDARD
+                .encode_to(b"foobar", &mut &mut short_out[..2])
+                .expect_err("encode_to write fail")
+                .kind(),
+            ErrorKind::WriteZero
+        );
+        assert_eq!(
+            Engine::STANDARD
+                .encode_reader(&mut FailingReader, &mut sink)
+                .expect_err("encode_reader read fail")
+                .kind(),
+            ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            Engine::STANDARD
+                .encode_reader(&mut PartialReader::new(&[0u8; 100], 96), &mut &mut short_out[..10])
+                .expect_err("encode_reader feed write fail")
+                .kind(),
+            ErrorKind::WriteZero
+        );
+        assert_eq!(
+            Engine::STANDARD
+                .encode_reader(&mut PartialReader::new(b"foo", 3), &mut &mut short_out[..1])
+                .expect_err("encode_reader finish write fail")
+                .kind(),
+            ErrorKind::WriteZero
+        );
+
+        // Direct overflow guard checks on StreamEncoder::written.
+        let mut overflow_feed = StreamEncoder {
+            engine: Engine::STANDARD,
+            in_buf: [0u8; 96],
+            fill: 95,
+            written: usize::MAX - 10,
+        };
+        let mut big_sink = Cursor::new([0u8; 512]);
+        assert_eq!(
+            overflow_feed
+                .feed(&[0u8], &mut big_sink)
+                .expect_err("written overflow in feed")
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let overflow_finish = StreamEncoder {
+            engine: Engine::STANDARD,
+            in_buf: [0u8; 96],
+            fill: 3,
+            written: usize::MAX - 2,
+        };
+        assert_eq!(
+            overflow_finish
+                .finish(&mut big_sink)
+                .expect_err("written overflow in finish")
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // decode_to & decode_reader write failures in both feed (> 4 chars) and
+        // finish (<= 4 chars).
+        assert!(matches!(
+            Engine::STANDARD.decode_to(b"Zm9vYmFy", &mut &mut short_out[..1]),
+            Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::WriteZero
+        ));
+        assert!(matches!(
+            Engine::STANDARD.decode_to(b"Zm9v", &mut &mut short_out[..1]),
+            Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::WriteZero
+        ));
+        let io_dec_err = Engine::STANDARD
+            .decode_reader(&mut FailingReader, &mut sink)
+            .expect_err("decode_reader read fail");
+        assert!(
+            matches!(io_dec_err, DecodeIoError::Io(ref e) if e.kind() == ErrorKind::BrokenPipe)
+        );
+        let as_io_err: &dyn core::error::Error = &io_dec_err;
+        assert!(!format_display::<96>(as_io_err).as_str().is_empty());
+
+        assert!(matches!(
+            Engine::STANDARD.decode_reader(
+                &mut PartialReader::new(b"Zm9vYmFy", 8),
+                &mut &mut short_out[..1]
+            ),
+            Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::WriteZero
+        ));
+        assert!(matches!(
+            Engine::STANDARD.decode_reader(
+                &mut PartialReader::new(b"Zm9v", 4),
+                &mut &mut short_out[..1]
+            ),
+            Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::WriteZero
+        ));
     }
 
     #[cfg(feature = "alloc")]
@@ -1388,5 +1610,16 @@ mod tests {
             assert_eq!(decode(&std_enc).expect("std round-trip"), input);
             assert_eq!(decode_url(&url_enc).expect("url round-trip"), input);
         }
+
+        assert_eq!(
+            decode("Zm$v"),
+            Err(DecodeError::InvalidByte {
+                offset: 2,
+                byte: b'$'
+            })
+        );
+        assert_eq!(decode("Zg"), Err(DecodeError::InvalidLength(2)));
+        assert_eq!(decode_url("Zg=="), Err(DecodeError::InvalidPadding));
+        assert_eq!(decode_url("Zh"), Err(DecodeError::TrailingBits { offset: 1 }));
     }
 }

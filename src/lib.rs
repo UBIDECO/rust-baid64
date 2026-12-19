@@ -129,3 +129,79 @@ pub use baid64::{
     BAID64_ALPHABET, Baid64Display, Baid64ParseError, DisplayBaid64, FromBaid64Str, HRI_MAX_LEN,
     ID_MAX_LEN, ID_MIN_LEN, is_valid_hri,
 };
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::*;
+
+    use super::*;
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn root_reexports_and_bounds() {
+        assert_eq!(ID_MIN_LEN, 4);
+        assert_eq!(ID_MAX_LEN, usize::from(u16::MAX));
+        assert_eq!(HRI_MAX_LEN, 16);
+        assert_eq!(BAID64_ALPHABET.len(), 64);
+        assert!(is_valid_hri("contract"));
+        assert!(!is_valid_hri(""));
+    }
+
+    #[cfg(feature = "amplify_io")]
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn read_chunk_handles_interrupted_overreport_and_errors() {
+        use amplify_io::traits::Read;
+        use amplify_io::{ErrorKind, IoError, IoResult};
+
+        struct ScriptedReader {
+            step: u8,
+        }
+
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+                self.step += 1;
+                match self.step {
+                    1 | 2 => Err(IoError::from_kind(ErrorKind::Interrupted)),
+                    3 => {
+                        buf[..2].copy_from_slice(b"ok");
+                        Ok(2)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        struct OverreportingReader;
+
+        impl Read for OverreportingReader {
+            fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> { Ok(buf.len() + 1) }
+        }
+
+        struct FailingReader;
+
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> IoResult<usize> {
+                Err(IoError::from_kind(ErrorKind::BrokenPipe))
+            }
+        }
+
+        let mut buf = [0u8; 4];
+        let mut scripted = ScriptedReader { step: 0 };
+        assert_eq!(io::read_chunk(&mut scripted, &mut buf).expect("retries Interrupted"), 2);
+        assert_eq!(&buf[..2], b"ok");
+        assert_eq!(io::read_chunk(&mut scripted, &mut buf).expect("eof"), 0);
+
+        let over_err = io::read_chunk(&mut OverreportingReader, &mut buf)
+            .expect_err("must reject overreporting reader");
+        assert_eq!(over_err.kind(), ErrorKind::InvalidData);
+        let over_empty = io::read_chunk(&mut OverreportingReader, &mut [])
+            .expect_err("must reject overreporting on empty slice");
+        assert_eq!(over_empty.kind(), ErrorKind::InvalidData);
+
+        let io_err =
+            io::read_chunk(&mut FailingReader, &mut buf).expect_err("must propagate IoError");
+        assert_eq!(io_err.kind(), ErrorKind::BrokenPipe);
+    }
+}

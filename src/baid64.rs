@@ -1210,12 +1210,11 @@ mod tests {
     impl<const N: usize> Write for StackStr<N> {
         fn write_str(&mut self, s: &str) -> fmt::Result {
             let bytes = s.as_bytes();
-            let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
-            self.buf
-                .get_mut(self.len..end)
-                .ok_or(fmt::Error)?
-                .copy_from_slice(bytes);
-            self.len = end;
+            if bytes.len() > N - self.len {
+                return Err(fmt::Error);
+            }
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
             Ok(())
         }
     }
@@ -1301,6 +1300,21 @@ mod tests {
 
     impl FromBaid64Str<128> for LargeId {}
 
+    #[derive(Debug, Clone, PartialEq, Eq, From)]
+    struct ShortEmbeddedId([u8; 4]);
+
+    impl DisplayBaid64<4> for ShortEmbeddedId {
+        const HRI: &'static str = "short4";
+        const CHUNKING: bool = true;
+        const PREFIX: bool = true;
+        const EMBED_CHECKSUM: bool = true;
+        const MNEMONIC: bool = true;
+
+        fn to_baid64_payload(&self) -> [u8; 4] { self.0 }
+    }
+
+    impl FromBaid64Str<4> for ShortEmbeddedId {}
+
     #[test]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     fn test_check_function() {
@@ -1371,6 +1385,15 @@ mod tests {
             .use_mnemonic()
             .embed_checksum();
         assert_eq!(CONST_DISPLAY, display);
+
+        assert_eq!(encoded_b64_len(32), 43);
+        assert!(max_baid64_str_len(32) > 43);
+        let display_hi = Baid64Display::new(hri, [2; 32])
+            .use_hri()
+            .use_chunking()
+            .use_mnemonic()
+            .embed_checksum();
+        assert!(display < display_hi);
     }
 
     #[test]
@@ -1407,7 +1430,107 @@ mod tests {
         let mut both_buf = StackStr::<64>::new();
         write!(&mut both_buf, "{display:-#}").expect("fits");
         assert_eq!(both_buf.as_str(), encoded_str);
+
+        // Starting with prefix = false, suffix = false inverts in the opposite
+        // direction.
+        let bare = Baid64Display::new(hri, payload).embed_checksum();
+        assert_eq!(format_display::<64>(bare).as_str(), encoded_str);
+        let mut bare_minus = StackStr::<64>::new();
+        write!(&mut bare_minus, "{bare:-}").expect("fits");
+        assert_eq!(bare_minus.as_str(), expected_alt.as_str());
+        let mut bare_alt = StackStr::<64>::new();
+        write!(&mut bare_alt, "{bare:#}").expect("fits");
+        assert_eq!(bare_alt.as_str(), expected_minus.as_str());
+        let mut bare_both = StackStr::<64>::new();
+        write!(&mut bare_both, "{bare:-#}").expect("fits");
+        assert_eq!(bare_both.as_str(), expected_full.as_str());
+
+        // Unchunked display with chunk_first = 0 formats cleanly without
+        // chunking.
+        let zero_first_unchunked =
+            Baid64Display::with(hri, payload, false, 0, 7, false, false, true);
+        assert_eq!(format_display::<64>(zero_first_unchunked).as_str(), encoded_str);
+
+        // Display propagates fmt::Error on every output segment of a chunked
+        // LargeId.
+        struct LimitedFmt {
+            rem: usize,
+        }
+        impl Write for LimitedFmt {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                if s.len() > self.rem {
+                    return Err(fmt::Error);
+                }
+                self.rem -= s.len();
+                Ok(())
+            }
+        }
+        let large = LargeId(core::array::from_fn(|i| u8::try_from(i).expect("fits u8")));
+        let large_disp = large.display_baid64();
+        let full_len = large_disp.encoded_len();
+        for limit in 0..full_len {
+            let mut w = LimitedFmt { rem: limit };
+            assert_eq!(write!(&mut w, "{large_disp}"), Err(fmt::Error));
+        }
+        let mut exact_w = LimitedFmt { rem: full_len };
+        assert_eq!(write!(&mut exact_w, "{large_disp}"), Ok(()));
+        let mut tiny_stack = StackStr::<4>::new();
+        assert_eq!(write!(&mut tiny_stack, "{display}"), Err(fmt::Error));
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[should_panic(expected = "invalid Baid64 HRI")]
+    fn test_baid64_display_panics_on_invalid_hri() { let _ = Baid64Display::new("", [0u8; 4]); }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[should_panic(expected = "Baid64 chunk sizes must be non-zero")]
+    fn test_baid64_display_with_panics_on_zero_chunk_first() {
+        let _ = Baid64Display::with("testHRI", [0u8; 4], true, 0, 7, false, false, false);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[should_panic(expected = "Baid64 chunk sizes must be non-zero")]
+    fn test_baid64_display_with_panics_on_zero_chunk_len() {
+        let _ = Baid64Display::with("testHRI", [0u8; 4], true, 8, 0, false, false, false);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[should_panic(expected = "Baid64 chunk sizes must be non-zero")]
+    fn test_use_chunking_panics_when_chunk_first_zero() {
+        let _ = Baid64Display::with("testHRI", [0u8; 4], false, 0, 7, false, false, false)
+            .use_chunking();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[should_panic(expected = "Baid64 chunk sizes must be non-zero")]
+    fn test_use_chunking_panics_when_chunk_len_zero() {
+        let _ = Baid64Display::with("testHRI", [0u8; 4], false, 8, 0, false, false, false)
+            .use_chunking();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[should_panic(expected = "Baid64 chunk sizes must be non-zero")]
+    fn test_use_chunking_with_panics_on_zero_first() {
+        let _ = Baid64Display::new("testHRI", [0u8; 4]).use_chunking_with(0, 7);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[should_panic(expected = "Baid64 chunk sizes must be non-zero")]
+    fn test_use_chunking_with_panics_on_zero_len() {
+        let _ = Baid64Display::new("testHRI", [0u8; 4]).use_chunking_with(8, 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[should_panic(expected = "Baid64 encoded length overflow")]
+    fn test_encoded_b64_len_panics_on_overflow() { let _ = encoded_b64_len(usize::MAX); }
 
     #[test]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
@@ -1439,16 +1562,13 @@ mod tests {
         // Incorrect HRI
         let mut bad_hri_str = StackStr::<128>::new();
         write!(&mut bad_hri_str, "wrongHRI:{encoded_str}#{mnemonic_triple}").expect("fits");
-        match TestBaid64::from_baid64_str(bad_hri_str.as_str()) {
+        assert_eq!(
+            TestBaid64::from_baid64_str(bad_hri_str.as_str()),
             Err(Baid64ParseError::InvalidHri {
-                expected,
-                found_len,
-            }) => {
-                assert_eq!(expected, "testHRI");
-                assert_eq!(found_len, "wrongHRI".len());
-            }
-            other => panic!("Expected InvalidHri error, got {other:?}"),
-        }
+                expected: "testHRI",
+                found_len: "wrongHRI".len(),
+            })
+        );
 
         // Incorrect mnemonic checksum without embedded checksum
         let bad_checksum = [0x00, 0x00, 0x00, 0x00];
@@ -1456,13 +1576,13 @@ mod tests {
         let mut bad_baid64_str = StackStr::<128>::new();
         write!(&mut bad_baid64_str, "{hri}:{encoded_str_without_checksum}#{bad_mnemonic}")
             .expect("fits");
-        match TestBaid64::from_baid64_str(bad_baid64_str.as_str()) {
-            Err(Baid64ParseError::InvalidChecksum { expected, found }) => {
-                assert_eq!(u32::from_le_bytes(checksum), expected);
-                assert_eq!(u32::from_le_bytes(bad_checksum), found);
-            }
-            other => panic!("Expected InvalidChecksum error, got {other:?}"),
-        }
+        assert_eq!(
+            TestBaid64::from_baid64_str(bad_baid64_str.as_str()),
+            Err(Baid64ParseError::InvalidChecksum {
+                expected: u32::from_le_bytes(checksum),
+                found: u32::from_le_bytes(bad_checksum),
+            })
+        );
 
         // Invalid Base64 length (len % 4 == 1)
         let mut invalid_base64_str = StackStr::<128>::new();
@@ -1485,6 +1605,15 @@ mod tests {
         let parsed = TestBaid64::from_baid64_str(no_checksum_str.as_str())
             .expect("Failed to parse without checksum");
         assert_eq!(parsed.payload, payload);
+
+        // Short 4-byte ID with embedded checksum ((4 + 4) % 3 == 2 -> tail
+        // quantum writes into embedded_buf).
+        let short_emb = ShortEmbeddedId([0x11, 0x22, 0x33, 0x44]);
+        let short_emb_s = format_display::<64>(short_emb.display_baid64());
+        assert_eq!(
+            ShortEmbeddedId::from_baid64_str(short_emb_s.as_str()).expect("valid ShortEmbeddedId"),
+            short_emb
+        );
     }
 
     #[test]
@@ -1775,6 +1904,56 @@ mod tests {
             TestBaid64::from_baid64_str(non_canonical.as_str()),
             Err(Baid64ParseError::Base64(DecodeError::TrailingBits { offset: 42 }))
         ));
+
+        // Empty Base64 payload body must be rejected with InvalidLen { actual:
+        // 0 }.
+        for empty_body in
+            ["", "testHRI:", "#academy-academy-academy", "testHRI:#academy-academy-academy"]
+        {
+            assert_eq!(
+                TestBaid64::from_baid64_str(empty_body),
+                Err(Baid64ParseError::InvalidLen {
+                    expected: 32,
+                    actual: 0
+                }),
+                "input: {empty_body}"
+            );
+        }
+
+        // Invalid Base64 characters in both interior 4-char quanta and trailing
+        // 2/3-char quanta.
+        let mut bad_q1 = StackStr::<64>::new();
+        write!(&mut bad_q1, "{}+{}", &b64[..5], &b64[6..]).expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_str(bad_q1.as_str()),
+            Err(Baid64ParseError::Base64(DecodeError::InvalidByte {
+                offset: 5,
+                byte: b'+'
+            }))
+        );
+        let mut bad_tail_char = StackStr::<64>::new();
+        write!(&mut bad_tail_char, "{}/", &b64[..b64.len() - 1]).expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_str(bad_tail_char.as_str()),
+            Err(Baid64ParseError::Base64(DecodeError::InvalidByte {
+                offset: 42,
+                byte: b'/'
+            }))
+        );
+
+        // Overlong decoded payload (> LEN + 4, hitting both full-quantum and
+        // tail-quantum skip paths).
+        let mut overlong_b64_buf = [0u8; 64];
+        let overlong_b64 = ENGINE
+            .encode_slice(&[0x77u8; 40], &mut overlong_b64_buf)
+            .expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_str(overlong_b64),
+            Err(Baid64ParseError::InvalidLen {
+                expected: 32,
+                actual: 40
+            })
+        );
     }
 
     #[cfg(feature = "amplify_io")]
@@ -1973,6 +2152,238 @@ mod tests {
         assert!(matches!(err_ascii, Baid64IoError::Parse(Baid64ParseError::Ascii(_))));
         let as_io_err: &dyn Error = &err_ascii;
         assert!(!format_display::<128>(as_io_err).as_str().is_empty());
+
+        // ShortEmbeddedId streaming round-trip, and valid streams without
+        // `#mnemonic` finishing in both ParserStage::Prefix (<= 16B) and
+        // ParserStage::Body (> 16B).
+        let short_emb = ShortEmbeddedId([0x11, 0x22, 0x33, 0x44]);
+        let mut se_cur = Cursor::new([0u8; 64]);
+        let se_len = short_emb
+            .write_baid64(&mut se_cur)
+            .expect("write ShortEmbeddedId");
+        assert_eq!(
+            ShortEmbeddedId::from_baid64_reader(&mut PartialReader::new(
+                &se_cur.get_ref()[..se_len],
+                1
+            ))
+            .expect("parse ShortEmbeddedId"),
+            short_emb
+        );
+
+        let mut bare_short = StackStr::<32>::new();
+        write!(&mut bare_short, "{:-#}", max_hri.display_baid64()).expect("fits");
+        assert!(bare_short.as_str().len() <= HRI_MAX_LEN);
+        assert_eq!(
+            MaxHriId::from_baid64_reader(&mut PartialReader::new(
+                bare_short.as_str().as_bytes(),
+                1
+            ))
+            .expect("parse short unprefixed without mnemonic"),
+            max_hri
+        );
+
+        let mut body_no_mnemo = StackStr::<128>::new();
+        write!(&mut body_no_mnemo, "{:#}", obj.display_baid64()).expect("fits");
+        assert!(body_no_mnemo.as_str().len() > HRI_MAX_LEN + 1);
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(
+                body_no_mnemo.as_str().as_bytes(),
+                2
+            ))
+            .expect("parse body stage without mnemonic"),
+            obj
+        );
+
+        // Additional streaming parser rejections for full parity with
+        // from_baid64_str:
+        // - no-colon prefix errors
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"-AAAA", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidChunking { offset: 0 }))
+        );
+        // - stripped_len % 4 == 1
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"testHRI:AAAAA", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::Base64(DecodeError::InvalidLength(5))))
+        );
+        // - InvalidByte in 4-char full quantum and in 2/3-char tail quantum
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"testHRI:AAAA+AAA", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::Base64(DecodeError::InvalidByte {
+                offset: 4,
+                byte: b'+'
+            })))
+        );
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"testHRI:AAAA/A", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::Base64(DecodeError::InvalidByte {
+                offset: 4,
+                byte: b'/'
+            })))
+        );
+        // - `#` encountered during ParserStage::Prefix with bad HRI and with
+        //   bad body
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"bad:AAAA#academy", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidHri {
+                expected: "testHRI",
+                found_len: 3
+            }))
+        );
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"testHRI:A#academy", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::Base64(DecodeError::InvalidLength(1))))
+        );
+        // - Prefix buffer full (17 bytes) with mismatched HRI
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(b"wrongHRI:0123456789", 1)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidHri {
+                expected: "testHRI",
+                found_len: 8
+            }))
+        );
+        // - `#` and EOF encountered during ParserStage::Body (> 16 bytes) with
+        //   trailing hyphen
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(
+                b"testHRI:AAAAAAAAAAAA-#academy",
+                1
+            )),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidChunking { offset: 20 }))
+        );
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(
+                b"testHRI:AAAAAAAAAAAAAAAAA-",
+                1
+            )),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidChunking { offset: 25 }))
+        );
+        // - 3-group mnemonic (> 8 bytes) flushing multiple groups inside
+        //   feed_with, and invalid mnemonic words
+        let mut nine_byte_mnemo = StackStr::<192>::new();
+        write!(
+            &mut nine_byte_mnemo,
+            "{body_part}#academy-academy-academy--academy-academy-academy--academy"
+        )
+        .expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(
+                nine_byte_mnemo.as_str().as_bytes(),
+                1
+            )),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidMnemonicLen { len: 9 }))
+        );
+        let mut bad_mnemo_feed = StackStr::<128>::new();
+        write!(&mut bad_mnemo_feed, "{body_part}#BAD").expect("fits");
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(
+                bad_mnemo_feed.as_str().as_bytes(),
+                1
+            )),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidMnemonic(_)))
+        ));
+        let mut bad_mnemo_finish = StackStr::<128>::new();
+        write!(&mut bad_mnemo_finish, "{body_part}#zzz").expect("fits");
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(
+                bad_mnemo_finish.as_str().as_bytes(),
+                1
+            )),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidMnemonic(_)))
+        ));
+        // - Wrong decoded byte length (both too short and > LEN + 4) and forged
+        //   embedded checksum
+        let mut wrong_len_buf = [0u8; 64];
+        let short_20 = ENGINE
+            .encode_slice(&[0x55u8; 20], &mut wrong_len_buf)
+            .expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(short_20.as_bytes(), 3)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidLen {
+                expected: 32,
+                actual: 20
+            }))
+        );
+        let overlong_40 = ENGINE
+            .encode_slice(&[0x77u8; 40], &mut wrong_len_buf)
+            .expect("fits");
+        assert_eq!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(overlong_40.as_bytes(), 3)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidLen {
+                expected: 32,
+                actual: 40
+            }))
+        );
+        let mut forged_emb_raw = [0u8; 36];
+        forged_emb_raw[..32].copy_from_slice(&obj.payload);
+        forged_emb_raw[32..].copy_from_slice(&[0xFF; 4]);
+        let forged_emb_b64 = ENGINE
+            .encode_slice(&forged_emb_raw, &mut wrong_len_buf)
+            .expect("fits");
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut PartialReader::new(forged_emb_b64.as_bytes(), 3)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidChecksum { .. }))
+        ));
+        // - TryFrom domain validation error on NonZeroId in from_baid64_reader
+        let zero_8_b64 = ENGINE
+            .encode_slice(&[0u8; 8], &mut wrong_len_buf)
+            .expect("fits");
+        assert_eq!(
+            NonZeroId::from_baid64_reader(&mut PartialReader::new(zero_8_b64.as_bytes(), 2)),
+            Err(Baid64IoError::Parse(Baid64ParseError::InvalidPayload))
+        );
+
+        // Baid64IoError From conversions and failing Read / Write streams.
+        let b64_dec_io =
+            Baid64IoError::from(base64::DecodeIoError::Decode(DecodeError::InvalidPadding));
+        assert_eq!(
+            b64_dec_io,
+            Baid64IoError::Parse(Baid64ParseError::Base64(DecodeError::InvalidPadding))
+        );
+        let b64_raw_io = Baid64IoError::from(base64::DecodeIoError::Io(IoError::from_kind(
+            amplify_io::ErrorKind::BrokenPipe,
+        )));
+        assert!(
+            matches!(b64_raw_io, Baid64IoError::Io(ref e) if e.kind() == amplify_io::ErrorKind::BrokenPipe)
+        );
+
+        let mnemo_dec_io = Baid64IoError::from(mnemonic::DecodeIoError::Decode(
+            mnemonic::DecodeError::UnrecognizedWord { offset: 0 },
+        ));
+        assert_eq!(
+            mnemo_dec_io,
+            Baid64IoError::Parse(Baid64ParseError::InvalidMnemonic(
+                mnemonic::DecodeError::UnrecognizedWord { offset: 0 }
+            ))
+        );
+        let mnemo_raw_io = Baid64IoError::from(mnemonic::DecodeIoError::Io(IoError::from_kind(
+            amplify_io::ErrorKind::TimedOut,
+        )));
+        assert!(
+            matches!(mnemo_raw_io, Baid64IoError::Io(ref e) if e.kind() == amplify_io::ErrorKind::TimedOut)
+        );
+
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> IoResult<usize> {
+                Err(IoError::from_kind(amplify_io::ErrorKind::BrokenPipe))
+            }
+        }
+        assert!(matches!(
+            TestBaid64::from_baid64_reader(&mut FailingReader),
+            Err(Baid64IoError::Io(ref e)) if e.kind() == amplify_io::ErrorKind::BrokenPipe
+        ));
+
+        let mut short_out = [0u8; 512];
+        for limit in 0..l_len {
+            assert_eq!(
+                large
+                    .write_baid64(&mut &mut short_out[..limit])
+                    .expect_err("write_baid64 must fail on short writer")
+                    .kind(),
+                amplify_io::ErrorKind::WriteZero
+            );
+        }
     }
 
     #[cfg(feature = "alloc")]
