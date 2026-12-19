@@ -822,7 +822,6 @@ const fn decode_core(input: &[u8], mut output: Option<&mut [u8]>) -> Result<usiz
     }
 
     let mut pos = 0usize;
-    let mut word_num = 0usize;
     let mut out_pos = 0usize;
     let mut acc = 0u32;
     let mut state = 0u8;
@@ -905,13 +904,12 @@ const fn decode_core(input: &[u8], mut output: Option<&mut [u8]>) -> Result<usiz
         }
 
         last_word_offset = word_offset;
-        word_num += 1;
 
         if pos == input.len() {
             break;
         }
 
-        let expected_hyphens = if word_num.is_multiple_of(3) { 2 } else { 1 };
+        let expected_hyphens = if matches!(state, 0 | 3) { 2 } else { 1 };
         let sep_start = pos;
         while pos < input.len() && input[pos] == b'-' {
             pos += 1;
@@ -1029,9 +1027,14 @@ pub const fn decode_slice<'o>(
 #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 pub fn decode(input: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
     let bytes = input.as_ref();
-    let mut buf = vec![0u8; max_decoded_len(bytes.len())];
-    let written = decode_core(bytes, Some(&mut buf))?;
-    buf.truncate(written);
+    let out_len = decoded_len(bytes)?;
+    let mut buf = vec![0u8; out_len];
+    if out_len > 0 {
+        match decode_core(bytes, Some(&mut buf)) {
+            Ok(_) => {}
+            Err(_) => unreachable!("input validated and sized via decoded_len"),
+        }
+    }
     Ok(buf)
 }
 
@@ -1112,9 +1115,9 @@ pub(crate) struct StreamDecoder {
     word_too_long: bool,
     word_offset: usize,
     last_word_offset: usize,
-    word_num: usize,
     acc: u32,
     state: u8,
+    started: bool,
     in_sep: bool,
     sep_start: usize,
     sep_count: usize,
@@ -1131,9 +1134,9 @@ impl StreamDecoder {
             word_too_long: false,
             word_offset: 0,
             last_word_offset: 0,
-            word_num: 0,
             acc: 0,
             state: 0,
+            started: false,
             in_sep: false,
             sep_start: 0,
             sep_count: 0,
@@ -1142,7 +1145,7 @@ impl StreamDecoder {
         }
     }
 
-    fn flush_word<E: From<DecodeError>>(
+    fn flush_word<E: From<DecodeError> + From<IoError>>(
         &mut self,
         emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -1207,9 +1210,13 @@ impl StreamDecoder {
                     }
                     .into());
                 };
+                let next_out = self
+                    .out_pos
+                    .checked_add(4)
+                    .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
                 let bytes = val.to_le_bytes();
                 emit(&bytes)?;
-                self.out_pos += 4;
+                self.out_pos = next_out;
                 self.acc = 0;
                 self.state = 0;
             }
@@ -1217,40 +1224,41 @@ impl StreamDecoder {
         }
 
         self.last_word_offset = self.word_offset;
-        self.word_num += 1;
         Ok(())
     }
 
-    pub(crate) fn feed_with<E: From<DecodeError>>(
+    pub(crate) fn feed_with<E: From<DecodeError> + From<IoError>>(
         &mut self,
         chunk: &[u8],
         mut emit: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         for &b in chunk {
-            if self.pos == 0 {
+            let next_pos = self
+                .pos
+                .checked_add(1)
+                .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
+            if !self.started {
                 if b == b'-' {
-                    return Err(DecodeError::InvalidSeparator { offset: 0 }.into());
+                    return Err(DecodeError::InvalidSeparator { offset: self.pos }.into());
                 }
                 if !b.is_ascii_lowercase() {
-                    return Err(DecodeError::InvalidByte { offset: 0, byte: b }.into());
+                    return Err(DecodeError::InvalidByte {
+                        offset: self.pos,
+                        byte: b,
+                    }
+                    .into());
                 }
-                self.word_offset = 0;
+                self.started = true;
+                self.word_offset = self.pos;
                 self.word_buf[0] = b;
                 self.word_len = 1;
                 self.word_too_long = false;
             } else if self.in_sep {
-                let expected_hyphens = if self.word_num.is_multiple_of(3) {
-                    2
-                } else {
-                    1
-                };
+                let expected_hyphens = if matches!(self.state, 0 | 3) { 2 } else { 1 };
                 if b == b'-' {
                     self.sep_count += 1;
                     if self.sep_count > expected_hyphens {
-                        return Err(DecodeError::InvalidSeparator {
-                            offset: self.sep_start + expected_hyphens,
-                        }
-                        .into());
+                        return Err(DecodeError::InvalidSeparator { offset: self.pos }.into());
                     }
                 } else if b.is_ascii_lowercase() {
                     if self.sep_count < expected_hyphens {
@@ -1290,16 +1298,16 @@ impl StreamDecoder {
                 }
                 .into());
             }
-            self.pos += 1;
+            self.pos = next_pos;
         }
         Ok(())
     }
 
-    pub(crate) fn finish_with<E: From<DecodeError>>(
+    pub(crate) fn finish_with<E: From<DecodeError> + From<IoError>>(
         mut self,
         mut emit: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<usize, E> {
-        if self.pos == 0 {
+        if !self.started {
             return Ok(0);
         }
         if self.in_sep {
@@ -1320,8 +1328,12 @@ impl StreamDecoder {
                     }
                     .into());
                 }
+                let next_out = self
+                    .out_pos
+                    .checked_add(1)
+                    .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
                 emit(&[self.acc as u8])?;
-                self.out_pos += 1;
+                self.out_pos = next_out;
             }
             2 => {
                 if self.acc > 0xFFFF {
@@ -1331,14 +1343,22 @@ impl StreamDecoder {
                     }
                     .into());
                 }
+                let next_out = self
+                    .out_pos
+                    .checked_add(2)
+                    .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
                 let [b0, b1, ..] = self.acc.to_le_bytes();
                 emit(&[b0, b1])?;
-                self.out_pos += 2;
+                self.out_pos = next_out;
             }
             3 => {
+                let next_out = self
+                    .out_pos
+                    .checked_add(3)
+                    .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
                 let [b0, b1, b2, _] = self.acc.to_le_bytes();
                 emit(&[b0, b1, b2])?;
-                self.out_pos += 3;
+                self.out_pos = next_out;
             }
             _ => unreachable!(),
         }
@@ -2239,6 +2259,58 @@ mod tests {
             ErrorKind::InvalidInput
         );
 
+        // Direct overflow and `pos == 0` wraparound-bypass guard checks on
+        // StreamDecoder.
+        let mut dec_pos_overflow = StreamDecoder {
+            pos: usize::MAX,
+            ..StreamDecoder::new()
+        };
+        assert!(matches!(
+            dec_pos_overflow.feed_with(b"a", |_| Ok::<_, DecodeIoError>(())),
+            Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::InvalidInput
+        ));
+
+        // Even if `started` is true while `pos == 0`, `finish_with` must still
+        // validate the buffered word rather than returning `Ok(0)`.
+        let started_at_zero = StreamDecoder {
+            word_buf: *b"notword",
+            word_len: 7,
+            started: true,
+            pos: 0,
+            ..StreamDecoder::new()
+        };
+        assert_eq!(
+            started_at_zero.finish_with(|_| Ok::<_, DecodeIoError>(())),
+            Err(DecodeIoError::Decode(DecodeError::UnrecognizedWord { offset: 0 }))
+        );
+
+        let mut dec_out_overflow_32 = StreamDecoder {
+            out_pos: usize::MAX - 2,
+            ..StreamDecoder::new()
+        };
+        assert!(matches!(
+            dec_out_overflow_32.feed_with(b"academy-academy-academy-", |_| {
+                Ok::<_, DecodeIoError>(())
+            }),
+            Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::InvalidInput
+        ));
+        for (tail, min_overflow_room) in [
+            (&b"academy"[..], 0usize),
+            (&b"academy-academy"[..], 1usize),
+            (&b"academy-academy-ego"[..], 2usize),
+        ] {
+            let mut dec = StreamDecoder {
+                out_pos: usize::MAX - min_overflow_room,
+                ..StreamDecoder::new()
+            };
+            dec.feed_with(tail, |_| Ok::<_, DecodeIoError>(()))
+                .expect("feed tail words");
+            assert!(matches!(
+                dec.finish_with(|_| Ok::<_, DecodeIoError>(())),
+                Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::InvalidInput
+            ));
+        }
+
         let io_dec_err =
             decode_reader(&mut FailingReader, &mut sink).expect_err("decode_reader read fail");
         assert!(
@@ -2292,5 +2364,12 @@ mod tests {
                 byte: b'A'
             })
         );
+
+        // Exact-size allocation without over-allocating `max_decoded_len`.
+        let four_bytes = decode("academy-academy-academy").expect("valid 4-byte mnemonic");
+        assert_eq!(four_bytes, [0, 0, 0, 0]);
+        assert_eq!(four_bytes.capacity(), 4);
+        let empty = decode("").expect("empty mnemonic");
+        assert_eq!(empty.capacity(), 0);
     }
 }

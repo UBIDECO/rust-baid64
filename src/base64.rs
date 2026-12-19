@@ -289,11 +289,11 @@ pub enum DecodeIoError {
 const fn adjust_decode_error(err: DecodeError, offset_base: usize) -> DecodeError {
     match err {
         DecodeError::InvalidByte { offset, byte } => DecodeError::InvalidByte {
-            offset: offset_base + offset,
+            offset: offset_base.saturating_add(offset),
             byte,
         },
         DecodeError::TrailingBits { offset } => DecodeError::TrailingBits {
-            offset: offset_base + offset,
+            offset: offset_base.saturating_add(offset),
         },
         other => other,
     }
@@ -692,16 +692,12 @@ impl Engine {
     #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
     pub fn decode(&self, input: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
         let bytes = input.as_ref();
-        let mut buf = vec![0u8; Self::max_decoded_len(bytes.len())];
-        let written = match self.decode_slice(bytes, &mut buf) {
-            Ok(slice) => slice.len(),
-            Err(DecodeSliceError::Decode(err)) => return Err(err),
-            Err(DecodeSliceError::OutputSliceTooSmall) => {
-                unreachable!("buffer sized via max_decoded_len")
-            }
-        };
-        buf.truncate(written);
-        Ok(buf)
+        let out_len = self.decoded_len(bytes)?;
+        let mut buf = vec![0u8; out_len];
+        match self.decode_slice(bytes, &mut buf) {
+            Ok(_) => Ok(buf),
+            Err(_) => unreachable!("input validated and sized via decoded_len"),
+        }
     }
 }
 
@@ -796,6 +792,10 @@ impl StreamDecoder {
             self.fill += take;
             chunk = &chunk[take..];
 
+            if self.total_in.checked_add(self.fill).is_none() {
+                return Err(IoError::from_kind(ErrorKind::InvalidInput).into());
+            }
+
             if self.fill > 4 {
                 let ready = ((self.fill - 1) / 4) * 4;
                 let decoded = match self.interior.decode_slice(&self.buf[..ready], &mut out_buf) {
@@ -807,8 +807,12 @@ impl StreamDecoder {
                         unreachable!("128 Base64 chars always decode to 96 bytes")
                     }
                 };
+                let next_out = self
+                    .total_out
+                    .checked_add(decoded.len())
+                    .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
                 writer.write_all(decoded)?;
-                self.total_out += decoded.len();
+                self.total_out = next_out;
                 self.buf.copy_within(ready..self.fill, 0);
                 self.fill -= ready;
                 self.total_in += ready;
@@ -818,10 +822,13 @@ impl StreamDecoder {
     }
 
     fn finish<W: Write>(self, writer: &mut W) -> Result<usize, DecodeIoError> {
-        let total_len = self.total_in + self.fill;
-        if total_len == 0 {
+        if self.total_in == 0 && self.fill == 0 {
             return Ok(0);
         }
+        let total_len = self
+            .total_in
+            .checked_add(self.fill)
+            .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
         if (matches!(self.engine.padding, Padding::Padded) && !total_len.is_multiple_of(4)) ||
             total_len % 4 == 1
         {
@@ -841,8 +848,12 @@ impl StreamDecoder {
                 unreachable!("<= 4 Base64 chars always decode to <= 3 bytes")
             }
         };
+        let next_out = self
+            .total_out
+            .checked_add(decoded.len())
+            .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
         writer.write_all(decoded)?;
-        Ok(self.total_out + decoded.len())
+        Ok(next_out)
     }
 }
 
@@ -1549,6 +1560,80 @@ mod tests {
             ErrorKind::InvalidInput
         );
 
+        // Direct overflow and wraparound-bypass guard checks on StreamDecoder.
+        let mut dec_in_overflow_feed = StreamDecoder {
+            engine: Engine::STANDARD,
+            interior: Engine::STANDARD_NO_PAD,
+            buf: [b'A'; 132],
+            fill: 4,
+            total_in: usize::MAX - 4,
+            total_out: 0,
+        };
+        assert!(matches!(
+            dec_in_overflow_feed.feed(b"A", &mut big_sink),
+            Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::InvalidInput
+        ));
+        let mut dec_out_overflow_feed = StreamDecoder {
+            engine: Engine::STANDARD,
+            interior: Engine::STANDARD_NO_PAD,
+            buf: [b'A'; 132],
+            fill: 4,
+            total_in: 0,
+            total_out: usize::MAX - 2,
+        };
+        assert!(matches!(
+            dec_out_overflow_feed.feed(b"A", &mut big_sink),
+            Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::InvalidInput
+        ));
+        // `total_in + fill == usize::MAX + 1` must fail with InvalidInput
+        // rather than wrapping `total_len` to 0 and skipping final-quantum
+        // validation.
+        let dec_wrap_zero_finish = StreamDecoder {
+            engine: Engine::STANDARD,
+            interior: Engine::STANDARD_NO_PAD,
+            buf: {
+                let mut b = [b'!'; 132];
+                b[..4].copy_from_slice(b"!!!!");
+                b
+            },
+            fill: 4,
+            total_in: usize::MAX - 3,
+            total_out: 0,
+        };
+        assert!(matches!(
+            dec_wrap_zero_finish.finish(&mut big_sink),
+            Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::InvalidInput
+        ));
+        let dec_out_overflow_finish = StreamDecoder {
+            engine: Engine::STANDARD,
+            interior: Engine::STANDARD_NO_PAD,
+            buf: [b'A'; 132],
+            fill: 4,
+            total_in: 0,
+            total_out: usize::MAX - 2,
+        };
+        assert!(matches!(
+            dec_out_overflow_finish.finish(&mut big_sink),
+            Err(DecodeIoError::Io(ref e)) if e.kind() == ErrorKind::InvalidInput
+        ));
+        assert_eq!(
+            adjust_decode_error(
+                DecodeError::InvalidByte {
+                    offset: 10,
+                    byte: b'!'
+                },
+                usize::MAX - 5
+            ),
+            DecodeError::InvalidByte {
+                offset: usize::MAX,
+                byte: b'!'
+            }
+        );
+        assert_eq!(
+            adjust_decode_error(DecodeError::TrailingBits { offset: 10 }, usize::MAX - 5),
+            DecodeError::TrailingBits { offset: usize::MAX }
+        );
+
         // decode_to & decode_reader write failures in both feed (> 4 chars) and
         // finish (<= 4 chars).
         assert!(matches!(
@@ -1621,5 +1706,12 @@ mod tests {
         assert_eq!(decode("Zg"), Err(DecodeError::InvalidLength(2)));
         assert_eq!(decode_url("Zg=="), Err(DecodeError::InvalidPadding));
         assert_eq!(decode_url("Zh"), Err(DecodeError::TrailingBits { offset: 1 }));
+
+        // Exact-size allocation without over-allocating `max_decoded_len`.
+        let one_byte = decode("Zg==").expect("1-byte padded decode");
+        assert_eq!(one_byte, b"f");
+        assert_eq!(one_byte.capacity(), 1);
+        let empty = decode("").expect("empty decode");
+        assert_eq!(empty.capacity(), 0);
     }
 }

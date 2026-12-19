@@ -137,6 +137,23 @@ pub const fn is_valid_hri(hri: &str) -> bool {
     true
 }
 
+const fn assert_valid_profile<const LEN: usize>(
+    hri: &str,
+    chunking: bool,
+    chunk_first: usize,
+    chunk_len: usize,
+) {
+    assert!(
+        LEN >= ID_MIN_LEN && LEN <= ID_MAX_LEN,
+        "Baid64 id payload length must be within ID_MIN_LEN..=ID_MAX_LEN"
+    );
+    assert!(is_valid_hri(hri), "invalid Baid64 HRI");
+    assert!(
+        !chunking || (chunk_first > 0 && chunk_len > 0),
+        "Baid64 chunk sizes must be non-zero when chunking is enabled"
+    );
+}
+
 const fn check<const LEN: usize>(hri: &str, payload: &[u8; LEN]) -> [u8; 4] {
     let key = sha256(hri.as_bytes());
     let mut sha = Sha256::new();
@@ -179,7 +196,48 @@ pub trait DisplayBaid64<const LEN: usize = 32> {
 
     /// Computes and returns the three-word mnemonic checksum [`WordTriple`] for
     /// this identifier without heap allocation.
+    ///
+    /// Fails at compile time if `LEN`, [`Self::HRI`], or chunking constants
+    /// violate the Baid64 identifier profile rules:
+    ///
+    /// ```compile_fail
+    /// use baid64::DisplayBaid64;
+    ///
+    /// struct BadHri([u8; 4]);
+    /// impl DisplayBaid64<4> for BadHri {
+    ///     const HRI: &'static str = "bad#hri";
+    ///     const CHUNKING: bool = false;
+    ///     const PREFIX: bool = true;
+    ///     const EMBED_CHECKSUM: bool = false;
+    ///     const MNEMONIC: bool = true;
+    ///     fn to_baid64_payload(&self) -> [u8; 4] { self.0 }
+    /// }
+    /// let _ = BadHri([0; 4]).baid64_mnemonic();
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use baid64::DisplayBaid64;
+    ///
+    /// struct TooShort([u8; 2]);
+    /// impl DisplayBaid64<2> for TooShort {
+    ///     const HRI: &'static str = "id";
+    ///     const CHUNKING: bool = false;
+    ///     const PREFIX: bool = true;
+    ///     const EMBED_CHECKSUM: bool = false;
+    ///     const MNEMONIC: bool = true;
+    ///     fn to_baid64_payload(&self) -> [u8; 2] { self.0 }
+    /// }
+    /// let _ = TooShort([0; 2]).baid64_mnemonic();
+    /// ```
     fn baid64_mnemonic(&self) -> WordTriple {
+        const {
+            assert_valid_profile::<LEN>(
+                Self::HRI,
+                Self::CHUNKING,
+                Self::CHUNK_FIRST,
+                Self::CHUNK_LEN,
+            );
+        }
         WordTriple::encode(check(Self::HRI, &self.to_baid64_payload()))
     }
 
@@ -187,15 +245,17 @@ pub trait DisplayBaid64<const LEN: usize = 32> {
     /// identifier.
     #[cfg(feature = "alloc")]
     #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
-    fn to_baid64_mnemonic(&self) -> String { self.display_baid64().mnemonic().to_owned() }
+    fn to_baid64_mnemonic(&self) -> String { self.baid64_mnemonic().as_str().to_owned() }
 
     /// Constructs a [`Baid64Display`] wrapper configured with this type's
     /// constants.
     fn display_baid64(&self) -> Baid64Display<LEN> {
         const {
-            assert!(
-                LEN >= ID_MIN_LEN && LEN <= ID_MAX_LEN,
-                "Baid64 id payload length must be within ID_MIN_LEN..=ID_MAX_LEN"
+            assert_valid_profile::<LEN>(
+                Self::HRI,
+                Self::CHUNKING,
+                Self::CHUNK_FIRST,
+                Self::CHUNK_LEN,
             );
         }
         Baid64Display::with(
@@ -402,14 +462,11 @@ where
     /// mismatched checksum, or fails `Self::try_from`.
     fn from_baid64_str(s: &str) -> Result<Self, Baid64ParseError> {
         const {
-            assert!(
-                LEN >= ID_MIN_LEN && LEN <= ID_MAX_LEN,
-                "Baid64 id payload length must be within ID_MIN_LEN..=ID_MAX_LEN"
-            );
-            assert!(is_valid_hri(Self::HRI), "invalid Baid64 HRI");
-            assert!(
-                !Self::CHUNKING || (Self::CHUNK_FIRST > 0 && Self::CHUNK_LEN > 0),
-                "Baid64 chunk sizes must be non-zero when chunking is enabled"
+            assert_valid_profile::<LEN>(
+                Self::HRI,
+                Self::CHUNKING,
+                Self::CHUNK_FIRST,
+                Self::CHUNK_LEN,
             );
         }
 
@@ -560,14 +617,11 @@ where
     #[cfg_attr(docsrs, doc(cfg(feature = "amplify_io")))]
     fn from_baid64_reader<R: Read>(reader: &mut R) -> Result<Self, Baid64IoError> {
         const {
-            assert!(
-                LEN >= ID_MIN_LEN && LEN <= ID_MAX_LEN,
-                "Baid64 id payload length must be within ID_MIN_LEN..=ID_MAX_LEN"
-            );
-            assert!(is_valid_hri(Self::HRI), "invalid Baid64 HRI");
-            assert!(
-                !Self::CHUNKING || (Self::CHUNK_FIRST > 0 && Self::CHUNK_LEN > 0),
-                "Baid64 chunk sizes must be non-zero when chunking is enabled"
+            assert_valid_profile::<LEN>(
+                Self::HRI,
+                Self::CHUNKING,
+                Self::CHUNK_FIRST,
+                Self::CHUNK_LEN,
             );
         }
 
@@ -581,8 +635,8 @@ where
             }
             parser.feed(&chunk[..n])?;
         }
-        let payload = parser.finish()?;
-        Self::try_from(payload).map_err(|_| Baid64ParseError::InvalidPayload.into())
+        parser.finish()?;
+        Self::try_from(parser.payload).map_err(|_| Baid64ParseError::InvalidPayload.into())
     }
 }
 
@@ -829,8 +883,9 @@ impl<const LEN: usize> Baid64ReaderParser<LEN> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<[u8; LEN], Baid64IoError> {
-        let mnemo_checksum = match self.stage {
+    fn finish(&mut self) -> Result<(), Baid64IoError> {
+        let stage = core::mem::replace(&mut self.stage, ParserStage::Body);
+        let mnemo_checksum = match stage {
             ParserStage::Prefix { buf, len } => {
                 self.resolve_prefix(&buf[..len])?;
                 self.finish_body(self.pos)?;
@@ -873,7 +928,7 @@ impl<const LEN: usize> Baid64ReaderParser<LEN> {
         let expected = u32::from_le_bytes(check(self.expected_hri, &self.payload));
         verify_checksum(embedded, expected)?;
         verify_checksum(mnemo_checksum, expected)?;
-        Ok(self.payload)
+        Ok(())
     }
 }
 
@@ -2383,6 +2438,106 @@ mod tests {
                     .kind(),
                 amplify_io::ErrorKind::WriteZero
             );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    fn test_rfc_vectors_and_prefix_boundaries() {
+        #[derive(Copy, Clone, Eq, PartialEq, Debug, From)]
+        struct Id4([u8; 4]);
+        impl DisplayBaid64<4> for Id4 {
+            const HRI: &'static str = "id";
+            const CHUNKING: bool = true;
+            const PREFIX: bool = true;
+            const EMBED_CHECKSUM: bool = true;
+            const MNEMONIC: bool = false;
+            fn to_baid64_payload(&self) -> [u8; 4] { self.0 }
+        }
+        impl FromBaid64Str<4> for Id4 {}
+
+        #[derive(Copy, Clone, Eq, PartialEq, Debug, From)]
+        struct ContractId([u8; 32]);
+        impl DisplayBaid64<32> for ContractId {
+            const HRI: &'static str = "contract";
+            const CHUNKING: bool = true;
+            const PREFIX: bool = true;
+            const EMBED_CHECKSUM: bool = true;
+            const MNEMONIC: bool = false;
+            fn to_baid64_payload(&self) -> [u8; 32] { self.0 }
+        }
+        impl FromBaid64Str<32> for ContractId {}
+
+        // RFC §10.1 Vector 1
+        let v1 = Id4([0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(check("id", &v1.0), [0x63, 0xBB, 0x85, 0x4B]);
+        assert_eq!(format_display::<64>(v1.display_baid64()).as_str(), "id:3q2_72O7-hUs");
+        assert_eq!(Id4::from_baid64_str("3q2_7w"), Ok(v1));
+        assert_eq!(Id4::from_baid64_str("id:3q2_72O7-hUs"), Ok(v1));
+
+        // RFC §10.1 Vector 2
+        let v2 = NonZeroId([1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(check("rgb:sch", &v2.0), [0xEB, 0xD7, 0x57, 0xA9]);
+        assert_eq!(NonZeroId::from_baid64_str("rgb:sch:AQIDBAUG-Bwg"), Ok(v2.clone()));
+        assert_eq!(NonZeroId::from_baid64_str("rgb:sch:AQID-BAUG-Bwg"), Ok(v2.clone()));
+        assert_eq!(NonZeroId::from_baid64_str("rgb:sch:AQIDBAUGBwjr11ep"), Ok(v2));
+
+        // RFC §10.1 Vector 3
+        let v3 = ContractId([0u8; 32]);
+        assert_eq!(check("contract", &v3.0), [0x70, 0xC5, 0xF5, 0xCF]);
+        assert_eq!(
+            format_display::<128>(v3.display_baid64()).as_str(),
+            "contract:AAAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAB-wxfXP"
+        );
+        assert_eq!(
+            ContractId::from_baid64_str(
+                "contract:AAAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA"
+            ),
+            Ok(v3)
+        );
+        assert_eq!(
+            ContractId::from_baid64_str(
+                "contract:AAAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAB-wxfXP"
+            ),
+            Ok(v3)
+        );
+
+        // RFC §10.1 Vector 4
+        let v4 = TestBaid64 {
+            payload: core::array::from_fn(|i| u8::try_from(i).expect("fits u8")),
+        };
+        assert_eq!(
+            TestBaid64::from_baid64_str("testHRI:AAECAwQF-BgcICQo-LDA0ODx-AREhMUF-RYXGBka-GxwdHh8"),
+            Ok(v4.clone())
+        );
+        assert_eq!(
+            TestBaid64::from_baid64_str("testHRI:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh_9jp~p"),
+            Ok(v4)
+        );
+
+        // RFC §10.2 invalid vectors & multi-colon boundary at byte 17
+        for bad in [
+            "wrongHRI:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "testhri:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-",
+            "AAAAAAAA--AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",
+            "AAAAAAAAAAAAA",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh~~~~~~",
+            "testHRI:AAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            let str_err = TestBaid64::from_baid64_str(bad).expect_err("slice must reject");
+            #[cfg(feature = "amplify_io")]
+            {
+                let io_err =
+                    TestBaid64::from_baid64_reader(&mut PartialReader::new(bad.as_bytes(), 1))
+                        .expect_err("reader must reject");
+                assert_eq!(io_err, Baid64IoError::Parse(str_err), "input: {bad}");
+            }
+            let _ = str_err;
         }
     }
 
